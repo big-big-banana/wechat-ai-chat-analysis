@@ -52,6 +52,8 @@ static NSMutableDictionary<NSString *, NSNumber *> *XMHeightCache(void) {
 - (void)render:(JGPTJudgeResult *)r width:(CGFloat)width messageKey:(NSString *)msgKey;
 @end
 
+static void XMRelayoutChatListForCell(UIView *cell);
+
 @implementation XMInlineCardView
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -269,7 +271,8 @@ static UIFont *XMReplyFont(void) { return [UIFont systemFontOfSize:12.5]; }
     [e toggleCollapsedMessageKey:self.msgKey];
     XMSwipeCardHeightCache(self.msgKey);   // 展开时立刻清缓存，行高/卡片下一帧一起重算，不空出
     [JGPTCommon toast:@"已展开分析" in:self.superview];
-    [JGPTInlineCard refreshVisibleChatList];
+    // 同步重算，和 handleTap 一致，消除「缩回→让出」的两帧跳动
+    XMRelayoutChatListForCell(self.superview);
 }
 
 - (void)regenTapped:(UIButton *)sender {
@@ -589,7 +592,26 @@ static const void *kXMCollapseTapKey = &kXMCollapseTapKey;
     [e toggleCollapsedMessageKey:card.msgKey];
     XMSwipeCardHeightCache(card.msgKey);   // 立即清该行缓存高度，下一帧 行高/卡片 一起重算，不滞后
     [JGPTCommon toast:@"已收起，点小条展开" in:cell];
-    [JGPTInlineCard refreshVisibleChatList];
+    // 同步重算：立刻对当前 cell 的 tableView 做 beginUpdates/endUpdates + layoutIfNeeded，
+    // 让 行高 与 卡片布局 在同一帧完成，消除「让出空间→缩回」的两帧跳动。
+    XMRelayoutChatListForCell(cell);
+}
+
+// 同步重算某 cell 所在列表的行高 + 布局（不 dispatch_async，点击时立刻生效）
+static void XMRelayoutChatListForCell(UIView *cell) {
+    if (JGPTMenuIsOpen()) return;
+    UIView *v = cell.superview;
+    while (v) {
+        if ([v isKindOfClass:[UITableView class]]) {
+            UITableView *tv = (UITableView *)v;
+            [tv beginUpdates];
+            [tv endUpdates];
+            for (UITableViewCell *c in tv.visibleCells) [c setNeedsLayout];
+            [tv layoutIfNeeded];   // 同帧完成 行高重算 + 卡片布局
+            return;
+        }
+        v = v.superview;
+    }
 }
 @end
 
