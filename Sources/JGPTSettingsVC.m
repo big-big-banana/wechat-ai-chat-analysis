@@ -82,7 +82,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case XMSectionBasic: return 1;
-        case XMSectionApi: return 6;
+        case XMSectionApi: return 7;
         case XMSectionMedia: return 8;
         case XMSectionBehavior: return 9;
         case XMSectionMemory: return 2;
@@ -165,6 +165,14 @@ typedef NS_ENUM(NSInteger, XMSection) {
         }
         if (r == 3) return [self cellWithTitle:@"对话模型" detail:c.apiModel.length ? c.apiModel : @"未设置" accessory:UITableViewCellAccessoryDisclosureIndicator];
         if (r == 4) return [self cellWithTitle:@"获取模型" detail:@"" accessory:UITableViewCellAccessoryDisclosureIndicator];
+        if (r == 5) {
+            NSArray *pool = [c apiKeyPool];
+            NSInteger extra = pool.count > 1 ? (NSInteger)pool.count - 1 : 0;
+            NSString *detail = c.apiKeysExtra.length
+                ? [NSString stringWithFormat:@"备用 %ld 个", (long)extra]
+                : @"未设置";
+            return [self cellWithTitle:@"多 Key 轮换" detail:detail accessory:UITableViewCellAccessoryDisclosureIndicator];
+        }
         return [self cellWithTitle:@"关联上下文" detail:[NSString stringWithFormat:@"%ld 条", (long)c.contextLines] accessory:UITableViewCellAccessoryDisclosureIndicator];
     }
     if (s == XMSectionMedia) {
@@ -249,6 +257,13 @@ typedef NS_ENUM(NSInteger, XMSection) {
         } else if (r == 4) {
             [self fetchModels];
         } else if (r == 5) {
+            [JGPTCommon input:@"多 Key 轮换（备用 Key，换行/逗号/分号分隔，401/403 自动换下一个）"
+                            value:c.apiKeysExtra in:self done:^(NSString *t) {
+                c.apiKeysExtra = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                [c synchronize];
+                [JGPTCommon toast:[NSString stringWithFormat:@"当前 Key 池 %lu 个", (unsigned long)[c apiKeyPool].count] in:self.view];
+            }];
+        } else if (r == 6) {
             [self chooseContext];
         }
     } else if (s == XMSectionMedia) {

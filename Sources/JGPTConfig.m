@@ -39,6 +39,7 @@ static NSString * const kUsagePrefix = @"xb.usage.";
         @"xb.apiPreset": @(JGPTApiPresetDefault),
         @"xb.customBase": @"",
         @"xb.apiKey": @"",
+        @"xb.apiKeysExtra": @"",
         @"xb.apiModel": JGPTDefaultModel,
         @"xb.imageModel": JGPTDefaultImageModel,
         @"xb.videoModel": JGPTDefaultVideoModel,
@@ -103,6 +104,8 @@ static NSString * const kUsagePrefix = @"xb.usage.";
 - (void)setCustomBase:(NSString *)v { [self.defaults setObject:v ?: @"" forKey:@"xb.customBase"]; }
 - (NSString *)apiKey { return [self.defaults stringForKey:@"xb.apiKey"] ?: @""; }
 - (void)setApiKey:(NSString *)v { [self.defaults setObject:v ?: @"" forKey:@"xb.apiKey"]; }
+- (NSString *)apiKeysExtra { return [self.defaults stringForKey:@"xb.apiKeysExtra"] ?: @""; }
+- (void)setApiKeysExtra:(NSString *)v { [self.defaults setObject:v ?: @"" forKey:@"xb.apiKeysExtra"]; }
 - (NSString *)apiModel { return [self.defaults stringForKey:@"xb.apiModel"] ?: @""; }
 - (void)setApiModel:(NSString *)v { [self.defaults setObject:v ?: @"" forKey:@"xb.apiModel"]; }
 - (NSString *)imageModel { return [self.defaults stringForKey:@"xb.imageModel"] ?: @""; }
@@ -270,6 +273,23 @@ static NSString * const kUsagePrefix = @"xb.usage.";
         [self.defaults removeObjectForKey:[NSString stringWithFormat:@"%@%@.total", kUsagePrefix, lane]];
     }
     [self.defaults synchronize];
+}
+
+- (NSArray<NSString *> *)apiKeyPool {
+    // 主 Key + 额外备用（换行 / 逗号 / 分号分隔），去空白、去重、保序。
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSArray *raw = [@[self.apiKey, self.apiKeysExtra]
+                filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]];
+    for (NSString *chunk in raw) {
+        NSArray *parts = [chunk componentsSeparatedByCharactersInSet:
+                          [NSCharacterSet characterSetWithCharactersInString:@"\n\r,;"]];
+        for (NSString *p in parts) {
+            NSString *k = [[p stringByTrimmingCharactersInSet:
+                            [NSCharacterSet whitespaceCharacterSet]] copy];
+            if (k.length && ![out containsObject:k]) [out addObject:k];
+        }
+    }
+    return out;
 }
 
 - (void)synchronize {

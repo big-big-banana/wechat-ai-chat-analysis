@@ -32,6 +32,8 @@ FOUNDATION_EXPORT NSString * const JGPTDefaultImageModel;
 @property (nonatomic, assign) JGPTApiPreset apiPreset;
 @property (nonatomic, copy) NSString *customBase;
 @property (nonatomic, copy) NSString *apiKey;
+// 额外备用 Key（多 Key 轮换）：换行 / 逗号 / 分号分隔，请求失败(401/403)自动换下一个
+@property (nonatomic, copy) NSString *apiKeysExtra;
 @property (nonatomic, copy) NSString *apiModel;
 @property (nonatomic, copy) NSString *imageModel;
 @property (nonatomic, copy) NSString *videoModel;
@@ -83,6 +85,9 @@ FOUNDATION_EXPORT NSString * const JGPTDefaultImageModel;
 - (void)addUsage:(NSInteger)tokens lane:(NSString *)lane;
 - (NSDictionary *)usageForLane:(NSString *)lane;
 - (void)clearUsage;
+
+// 多 Key：返回按顺序去重后的 Key 池（主 Key + 额外备用），供请求轮换使用
+- (NSArray<NSString *> *)apiKeyPool;
 
 - (void)synchronize;
 @end

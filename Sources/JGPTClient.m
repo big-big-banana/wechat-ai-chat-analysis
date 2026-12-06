@@ -79,6 +79,69 @@
     return req;
 }
 
+// 多 Key 轮换用：从第 idx 把 key 开始试，401/403 时自动换下一把。
+static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
+                          NSInteger *idxPtr,
+                          NSString *url,
+                          NSData *body,
+                          NSString *lane,
+                          JGPTClient *client,
+                          JGPTCompletion completion) {
+    if (*idxPtr >= (NSInteger)keys.count) {
+        if (completion) completion(nil, nil,
+            [NSError errorWithDomain:@"微信 AI 会话分析" code:-1
+                    userInfo:@{NSLocalizedDescriptionKey:@"没有可用 Key"}]);
+        return;
+    }
+    NSString *key = keys[*idxPtr];
+    NSMutableURLRequest *req = [client requestFor:url key:key];
+    req.HTTPBody = body;
+    JGPTConfig *c = [JGPTConfig shared];
+    [[[client session] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSString *raw = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+        NSDictionary *json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (!json && raw.length) json = [JGPTClient parseJSONLoose:raw];
+        NSInteger code = [(NSHTTPURLResponse *)resp statusCode];
+        if (!err && code >= 400) {
+            NSString *msg = json[@"error"][@"message"] ?: [NSString stringWithFormat:@"HTTP %ld", (long)code];
+            if (code == 401 || code == 403) {
+                if (*idxPtr + 1 < (NSInteger)keys.count) {
+                    // 换下一把 key 再试
+                    *idxPtr += 1;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        XMPostKeyPool(keys, idxPtr, url, body, lane, client, completion);
+                    });
+                    return;
+                }
+                msg = [NSString stringWithFormat:@"%@\n（全部 Key 无效或没权限：设置 → 接口线路 → 多 Key 轮换，至少留一个有效 Key）", msg];
+            } else if (code == 404 || [msg.lowercaseString containsString:@"model"]) {
+                msg = [NSString stringWithFormat:@"%@\n（模型不可用：设置 → 接口线路 → 获取模型，换一个再试）", msg];
+            }
+            err = [NSError errorWithDomain:@"微信 AI 会话分析" code:code userInfo:@{NSLocalizedDescriptionKey: msg}];
+        }
+        if (json[@"usage"][@"total_tokens"])
+            [c addUsage:[json[@"usage"][@"total_tokens"] integerValue] lane:lane ?: @"chat"];
+        if (completion) completion(json, raw, err);
+    }] resume];
+}
+
+- (void)postBody:(NSData *)body
+      toEndpoint:(NSString *)url
+         laneName:(NSString *)lane
+       completion:(JGPTCompletion)completion {
+    JGPTConfig *c = [JGPTConfig shared];
+    NSMutableArray *keys = [NSMutableArray arrayWithArray:[c apiKeyPool]];
+    if (!keys.count) [keys addObject:@""];   // 没填 key 也能发（不带 Authorization）
+    if (!url.length) {
+        if (completion) completion(nil, nil,
+            [NSError errorWithDomain:@"微信 AI 会话分析" code:1
+                    userInfo:@{NSLocalizedDescriptionKey:@"接口地址为空"}]);
+        return;
+    }
+    __block NSInteger idx = 0;
+    XMPostKeyPool(keys, &idx, url, body, lane ?: @"chat", self, completion);
+}
+
 - (NSURLSession *)session {
     static NSURLSession *session = nil;
     static dispatch_once_t once;
@@ -157,8 +220,7 @@
              maxTokens:(NSInteger)maxTokens
             completion:(JGPTCompletion)completion {
     NSString *url = [self endpoint:@"/chat/completions"];
-    NSMutableURLRequest *req = [self requestFor:url];
-    if (!req) {
+    if (!url.length) {
         if (completion) completion(nil, nil, [NSError errorWithDomain:@"微信 AI 会话分析" code:1
                                                               userInfo:@{NSLocalizedDescriptionKey: @"接口地址为空"}]);
         return;
@@ -176,25 +238,9 @@
     if (maxTokens > 0) body[@"max_tokens"] = @(maxTokens);
     [body addEntriesFromDictionary:[self thinkingPayload]];
 
-    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    [[[self session] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        NSString *raw = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-        NSDictionary *json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        if (!json && raw.length) json = [JGPTClient parseJSONLoose:raw];
-        NSInteger code = [(NSHTTPURLResponse *)resp statusCode];
-        if (!err && code >= 400) {
-            NSString *msg = json[@"error"][@"message"] ?: [NSString stringWithFormat:@"HTTP %ld", (long)code];
-            if (code == 404 || [msg.lowercaseString containsString:@"model"]) {
-                msg = [NSString stringWithFormat:@"%@\n（模型不可用：设置 → 接口线路 → 获取模型，换一个再试）", msg];
-            } else if (code == 401 || code == 403) {
-                msg = [NSString stringWithFormat:@"%@\n（Key 无效或没权限：设置 → 接口线路 → API Key）", msg];
-            }
-            err = [NSError errorWithDomain:@"微信 AI 会话分析" code:code userInfo:@{NSLocalizedDescriptionKey: msg}];
-        }
-        if (json[@"usage"][@"total_tokens"])
-            [c addUsage:[json[@"usage"][@"total_tokens"] integerValue] lane:lane ?: @"chat"];
-        if (completion) completion(json, raw, err);
-    }] resume];
+    NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    // 多 Key 轮换：第一个 key 401/403 时自动换下一个
+    [self postBody:bodyData toEndpoint:url laneName:lane completion:completion];
 }
 
 #pragma mark - 画图
