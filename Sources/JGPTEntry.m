@@ -10,6 +10,7 @@
 #import "JGPTInlineCard.h"
 #import "JGPTAssistantPanel.h"
 #import "JGPTMessageMenu.h"
+#import "JGPTProbe.h"
 
 // 只保留三条消息级 hook + 一条入口挂载定时器。
 // 不再 hook 任何 UIViewController 生命周期：与 WCFloatSplit 这类插件
@@ -367,6 +368,7 @@ __attribute__((constructor)) static void XMInit(void) {
             [[JGPTWeChat shared] registerPluginEntry];
             [[JGPTWeChat shared] renameLegacyPluginEntries];
             JGPTLog(@"微信 AI 会话分析 loaded");
+            [JGPTProbe run];   // 枚举 CMessageMgr 等类方法表，落盘供挑选读取接口
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [[JGPTWeChat shared] registerPluginEntry];

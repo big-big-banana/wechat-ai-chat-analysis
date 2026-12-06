@@ -36,7 +36,8 @@ WeChatAIAnalysis_FILES = \
 	Sources/JGPTMediaLog.m \
 	Sources/JGPTMediaLogVC.m \
 	Sources/JGPTMemoryVC.m \
-	Sources/JGPTEntry.m
+	Sources/JGPTEntry.m \
+	Sources/JGPTProbe.m
 
 WeChatAIAnalysis_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore Photos AVFoundation
 WeChatAIAnalysis_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
