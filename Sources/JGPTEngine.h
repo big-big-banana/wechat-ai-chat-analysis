@@ -25,6 +25,10 @@
 // 这条消息是否是手动分析过的（内嵌卡据此显示，不看会话开关）
 - (BOOL)isManualMessageKey:(NSString *)key;
 
+// 点消息 → 手动收起/恢复这条消息下的分析卡（折叠）
+- (BOOL)isCollapsedMessageKey:(NSString *)key;
+- (void)toggleCollapsedMessageKey:(NSString *)key;
+
 // 本地兜底判断
 - (JGPTJudgeResult *)localJudge:(NSString *)text chat:(NSString *)chat;
 

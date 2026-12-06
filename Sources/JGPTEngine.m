@@ -13,6 +13,7 @@
 @property (nonatomic, strong) NSMutableDictionary<NSString *, JGPTJudgeResult *> *cache;
 // 手动长按分析过的消息（会话开关关着也要显示卡片）
 @property (nonatomic, strong) NSMutableSet<NSString *> *manualKeys;
+@property (nonatomic, strong) NSMutableSet<NSString *> *collapsedKeys;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, JGPTJudgeResult *> *messageCache;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *lastIncoming;
 @property (nonatomic, strong) NSMutableSet<NSString *> *seen;
@@ -51,6 +52,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
         _lastIncoming = [NSMutableDictionary dictionary];
         _seen = [NSMutableSet set];
         _manualKeys = [NSMutableSet set];
+        _collapsedKeys = [NSMutableSet set];
         _publishTimes = [NSMutableDictionary dictionary];
         _lock = [[NSRecursiveLock alloc] init];
     }
@@ -652,6 +654,26 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     BOOL v = [self.manualKeys containsObject:key];
     [self.lock unlock];
     return v;
+}
+
+- (BOOL)isCollapsedMessageKey:(NSString *)key {
+    if (!key.length) return NO;
+    [self.lock lock];
+    BOOL v = [self.collapsedKeys containsObject:key];
+    [self.lock unlock];
+    return v;
+}
+
+- (void)toggleCollapsedMessageKey:(NSString *)key {
+    if (!key.length) return;
+    [self.lock lock];
+    if ([self.collapsedKeys containsObject:key]) {
+        [self.collapsedKeys removeObject:key];
+    } else {
+        [self.collapsedKeys addObject:key];
+        if (self.collapsedKeys.count > 400) [self.collapsedKeys removeAllObjects];
+    }
+    [self.lock unlock];
 }
 
 // 长按消息 → 只分析这一条。不写会话历史，不自动回复，不受会话开关限制。

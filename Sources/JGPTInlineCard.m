@@ -21,12 +21,18 @@ static const CGFloat kReplyGap = 6;
 static const CGFloat kRegenRowH = 30;
 static const CGFloat kRegenGap = 8;
 
+// 前向声明（实现见下方 @implementation 之后）
+static NSString *XMCardHeightCacheKey(NSString *msgKey, BOOL collapsed, JGPTJudgeResult *r, CGFloat width);
+static CGFloat XMAllocatedCardHeight(NSString *msgKey, BOOL collapsed, JGPTJudgeResult *r, CGFloat width);
+static void XMSwipeCardHeightCache(NSString *msgKey);
+
 static NSMutableDictionary<NSString *, NSNumber *> *XMHeightCache(void) {
     static NSMutableDictionary *d = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
     return d;
 }
+
 
 #pragma mark - 卡片视图
 
@@ -36,8 +42,13 @@ static NSMutableDictionary<NSString *, NSNumber *> *XMHeightCache(void) {
 @property (nonatomic, strong) UILabel *textLabel;
 @property (nonatomic, strong) UIStackView *replyStack;
 @property (nonatomic, strong) UIButton *regenButton;
+@property (nonatomic, strong) UIButton *expandButton;
+@property (nonatomic, assign) BOOL collapsed;
 @property (nonatomic, copy) NSString *msgKey;
 @property (nonatomic, assign) CGFloat measuredHeight;
+- (void)setCollapsed:(BOOL)collapsed;
+// 折叠态固定高度（一条「▸ 展开分析」小条）
++ (CGFloat)collapsedHeight;
 - (void)render:(JGPTJudgeResult *)r width:(CGFloat)width messageKey:(NSString *)msgKey;
 @end
 
@@ -67,6 +78,17 @@ static NSMutableDictionary<NSString *, NSNumber *> *XMHeightCache(void) {
         _regenButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
         [_regenButton addTarget:self action:@selector(regenTapped:) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:_regenButton];
+
+        // 折叠态：一条「▸ 展开分析」小条，点它展开（收起/展开的对称入口）
+        _expandButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_expandButton setTitle:@"▸ 展开分析" forState:UIControlStateNormal];
+        _expandButton.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        [_expandButton setTitleColor:[JGPTCommon accentColor] forState:UIControlStateNormal];
+        _expandButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        _expandButton.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 0);
+        _expandButton.hidden = YES;
+        [_expandButton addTarget:self action:@selector(expandTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_expandButton];
     }
     return self;
 }
@@ -199,6 +221,55 @@ static UIFont *XMReplyFont(void) { return [UIFont systemFontOfSize:12.5]; }
     self.regenButton.frame = CGRectMake(kCardPadX, replyY + replies + kRegenGap, textW, kRegenRowH);
     CGFloat regen = replies > 0 ? (kRegenGap + kRegenRowH) : 0;
     self.measuredHeight = kCardPadY * 2 + ceil(textH) + (replies > 0 ? 10 + replies : 0) + regen;
+    [self layoutExpandStrip];
+}
+
+// 折叠小条的布局：折叠态时显示「▸ 展开分析」，展开态隐藏。
+- (void)layoutExpandStrip {
+    if (!self.expandButton) return;
+    CGFloat w = self.bounds.size.width;
+    if (w < 10) w = 300;
+    CGFloat textW = w - kCardPadX * 2;
+    if (self.collapsed) {
+        self.expandButton.hidden = NO;
+        // 折叠整张卡就是一个小条，展开条占满
+        self.expandButton.frame = CGRectMake(kCardPadX, 5, textW, [self.class collapsedHeight] - 10);
+    } else {
+        self.expandButton.hidden = YES;
+    }
+}
+
+- (void)setCollapsed:(BOOL)collapsed {
+    if (_collapsed == collapsed) return;
+    _collapsed = collapsed;
+    if (collapsed) {
+        self.textLabel.hidden = YES;
+        self.replyStack.hidden = YES;
+        self.regenButton.hidden = YES;
+        self.expandButton.hidden = NO;
+        self.measuredHeight = [self.class collapsedHeight];
+    } else {
+        self.expandButton.hidden = YES;
+        // 展开时由 render: 重新填充文字/建议，这里只复位可见性
+        self.textLabel.hidden = NO;
+        self.replyStack.hidden = NO;
+    }
+    [self setNeedsLayout];
+}
+
++ (CGFloat)collapsedHeight {
+    // 一条小展开条：固定高度，行高 / 卡片都用它
+    return 30.0;
+}
+
+- (void)expandTapped {
+    if (!self.collapsed) return;
+    JGPTEngine *e = [JGPTEngine shared];
+    // 只用原始 messageKey 一把，和 XMCollapseActiveForWrap / handleTap 完全同源
+    [e toggleCollapsedMessageKey:self.msgKey];
+    XMSwipeCardHeightCache(self.msgKey);   // 展开时立刻清缓存，行高/卡片下一帧一起重算，不空出
+    [JGPTCommon toast:@"已展开分析" in:self.superview];
+    [JGPTInlineCard refreshVisibleChatList];
 }
 
 - (void)regenTapped:(UIButton *)sender {
@@ -224,6 +295,44 @@ static UIFont *XMReplyFont(void) { return [UIFont systemFontOfSize:12.5]; }
 }
 
 @end
+
+#pragma mark - 高度缓存（行高 与 卡片布局 共用，避免错位/空洞）
+
+// 按「消息key + 折叠态 + 内容hash」缓存卡片高度；行高和卡片布局都从这里取，
+// 保证同一帧 行高 == 卡片高，展开/收起不会留空洞、也不会滞后。
+static NSString *XMCardHeightCacheKey(NSString *msgKey, BOOL collapsed, JGPTJudgeResult *r, CGFloat width) {
+    NSString *contentHash;
+    if (collapsed) contentHash = @"collapsed";
+    else contentHash = [NSString stringWithFormat:@"%lu|%lu|%lu",
+                       (unsigned long)[[r.replies componentsJoinedByString:@"|"] hash],
+                       (unsigned long)r.humanRead.length,
+                       (unsigned long)(r.strategy.length + r.action.length + r.intent.length)];
+    return [NSString stringWithFormat:@"H|%@|%@|%.0f", msgKey ?: @"", contentHash, width];
+}
+
+static CGFloat XMAllocatedCardHeight(NSString *msgKey, BOOL collapsed, JGPTJudgeResult *r, CGFloat width) {
+    if (collapsed) return [XMInlineCardView collapsedHeight];
+    NSString *ck = XMCardHeightCacheKey(msgKey, NO, r, width);
+    @synchronized (XMHeightCache()) {
+        NSNumber *h = XMHeightCache()[ck];
+        if (h) return h.doubleValue;
+        CGFloat ch = [XMInlineCardView heightForResult:r width:width];
+        XMHeightCache()[ck] = @(ch);
+        if (XMHeightCache().count > 400) [XMHeightCache() removeAllObjects];
+        return ch;
+    }
+}
+
+// 折叠/展开时清掉该行缓存高度，让 行高 与 卡片 下一帧一起重算
+static void XMSwipeCardHeightCache(NSString *msgKey) {
+    if (!msgKey.length) return;
+    @synchronized (XMHeightCache()) {
+        NSArray *keys = XMHeightCache().allKeys;
+        for (NSString *k in keys) {
+            if ([k hasPrefix:[NSString stringWithFormat:@"H|%@|", msgKey]]) [XMHeightCache() removeObjectForKey:k];
+        }
+    }
+}
 
 #pragma mark - 取值
 
@@ -304,8 +413,8 @@ static JGPTJudgeResult *XMResultForWrap(id wrap) {
         text = [[w stripGroupSenderPrefix:text] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 
     NSString *key = [w messageKey:wrap];
-    // 长按手动分析过的这一条：即使会话开关没开也要显示
     NSString *composite = [NSString stringWithFormat:@"%@|%@", chat, text ?: @""];
+    // 长按手动分析过的这一条：即使会话开关没开也要显示
     BOOL manual = [[JGPTEngine shared] isManualMessageKey:key]
                || [[JGPTEngine shared] isManualMessageKey:composite];
     // 自动分析只处理别人发来的；长按手动分析的自己发的消息也要出卡片
@@ -372,6 +481,23 @@ static NSMutableDictionary<NSString *, NSValue *> *XMOrigCellLayoutMap(void) {
 // 自己的 trampoline，链条自然终止；加高度只在最外层做一次。
 static __thread NSInteger gXMInlineDepth = 0;
 
+// 折叠判定用的 key 对（原始 messageKey + chat|trim文本 composite），
+// 只用「原始 messageKey」一把（svr-xxx / loc-xxx，对同一消息稳定唯一）。
+// 不用 composite：群聊里 chat 的算法（handleIncoming 用 chatName、卡片用 XMChatOfWrap）
+// 可能不一致，会导致 key 分裂查不到。messageKey 与 chat 算法无关，最稳。
+static BOOL XMCollapseActiveForWrap(id wrap) {
+    if (!wrap) return NO;
+    JGPTWeChat *w = [JGPTWeChat shared];
+    // 必须和 cell layout 里 card.msgKey 的算法完全一致（含 fallback），
+    // 否则 messageKey 为空时两边 key 分裂、查不到。
+    JGPTJudgeResult *r = XMResultForWrap(wrap);
+    NSString *key = [w messageKey:wrap];
+    if (!key.length) key = [NSString stringWithFormat:@"%@|%@", r.chatID ?: @"", r.sourceText ?: @""];
+    if (!key.length) return NO;
+    JGPTEngine *e = [JGPTEngine shared];
+    return [e isCollapsedMessageKey:key];
+}
+
 static double XMRowHeightOriginal(id obj, Class cls) {
     NSValue *v = XMOrigRowHeightMap()[NSStringFromClass(cls)];
     if (!v) return 0;
@@ -407,22 +533,16 @@ static double XMRowHeightTrampoline(id obj, Class cls) {
             }
             if (ok) {
                 CGFloat width = [UIScreen mainScreen].bounds.size.width - 24;
+                // 折叠态：只留一条小展开条的高度，不留整张卡
+                BOOL isCollapsed = XMCollapseActiveForWrap(wrap);
+                if (isCollapsed) {
+                    gXMInlineDepth--;
+                    return base + [XMInlineCardView collapsedHeight] + 6;
+                }
                 // 读心是流式长出来的，行高必须跟着文本长度变，
                 // 否则卡片下半截会被裁掉（只按 replies 做 key 就会这样）。
-                NSString *cacheKey = [NSString stringWithFormat:@"%@|%.0f|%lu|%lu|%lu", key, width,
-                                      (unsigned long)[[r.replies componentsJoinedByString:@"|"] hash],
-                                      (unsigned long)r.humanRead.length,
-                                      (unsigned long)(r.strategy.length + r.action.length + r.intent.length)];
-                CGFloat cardH = 0;
-                @synchronized (XMHeightCache()) {
-                    NSNumber *h = XMHeightCache()[cacheKey];
-                    if (h) cardH = h.doubleValue;
-                    else {
-                        cardH = [XMInlineCardView heightForResult:r width:width];
-                        XMHeightCache()[cacheKey] = @(cardH);
-                        if (XMHeightCache().count > 400) [XMHeightCache() removeAllObjects];
-                    }
-                }
+                // 与卡片布局取同一份缓存高度，保证 行高 == 卡片高，不空出、不裁切
+                CGFloat cardH = XMAllocatedCardHeight(key, NO, r, width);
                 base += cardH + 6;
             }
         }
@@ -438,6 +558,52 @@ static void XMCellLayoutOriginal(id obj, Class cls, SEL _cmd) {
     if (!v) return;
     IMP imp = v.pointerValue;
     ((void (*)(id, SEL))imp)(obj, _cmd);
+}
+
+// 点卡片收起/恢复分析卡。
+// 用和 XMResultForWrap 完全一致的两把 key（原始 messageKey + chat|文本 composite），
+// 存进 collapsedKeys 后，下一帧 rowHeight/layout 会因「isCollapsed」直接不显示卡片。
+static const void *kXMCollapseTapKey = &kXMCollapseTapKey;
+
+@interface XMCellCollapseHandler : NSObject
+- (void)handleTap:(UITapGestureRecognizer *)g;
+@end
+
+@implementation XMCellCollapseHandler
+- (void)handleTap:(UITapGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateEnded) return;
+    UIView *cell = g.view;
+    UIView *cardV = objc_getAssociatedObject(cell, @"xb.inline.card");
+    if (![cardV isKindOfClass:[XMInlineCardView class]]) return;
+    XMInlineCardView *card = (XMInlineCardView *)cardV;
+    if (!card || card.hidden) return;
+    // 只在「卡片当前是展开态」且点中卡片本身时收起。
+    // 折叠态时卡片只剩一条展开小条，展开交给 expandButton 处理，这里不拦。
+    if (card.collapsed) return;
+    CGPoint p = [g locationInView:cell];
+    if (![card pointInside:[cell convertPoint:p toView:card] withEvent:nil]) return;
+
+    // 用 card 当前渲染结果的稳定 key（msgKey 是原始 messageKey），
+    // 只用原始 messageKey 一把，和 XMCollapseActiveForWrap / expandTapped 完全同源
+    JGPTEngine *e = [JGPTEngine shared];
+    [e toggleCollapsedMessageKey:card.msgKey];
+    XMSwipeCardHeightCache(card.msgKey);   // 立即清该行缓存高度，下一帧 行高/卡片 一起重算，不滞后
+    [JGPTCommon toast:@"已收起，点小条展开" in:cell];
+    [JGPTInlineCard refreshVisibleChatList];
+}
+@end
+
+static void XMArmCellCollapseTap(UIView *cell, XMInlineCardView *card) {
+    if (objc_getAssociatedObject(cell, kXMCollapseTapKey)) return;
+    static XMCellCollapseHandler *handler = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ handler = [[XMCellCollapseHandler alloc] init]; });
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:handler action:@selector(handleTap:)];
+    tap.cancelsTouchesInView = NO;
+    [cell addGestureRecognizer:tap];
+    objc_setAssociatedObject(cell, kXMCollapseTapKey, handler, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    (void)card;
 }
 
 static void XMCellLayoutTrampoline(id obj, Class cls, SEL _cmd) {
@@ -479,8 +645,14 @@ static void XMCellLayoutTrampoline(id obj, Class cls, SEL _cmd) {
                 }
                 if (card.superview != cell) [cell addSubview:card];
                 card.hidden = NO;
+                // 折叠态：显示成一条「▸ 展开分析」小条，点它展开
+                BOOL collapsedNow = XMCollapseActiveForWrap(wrap);
+                [card setCollapsed:collapsedNow];
+                NSString *cmKey = card.msgKey;
+                XMArmCellCollapseTap(cell, card);   // 幂等：卡片挂上就给 cell 加一次单击手势
 
-                CGFloat h = card.measuredHeight > 0 ? card.measuredHeight : [XMInlineCardView heightForResult:r width:width];
+                // 行高与卡片用同一份高度（XMAllocatedCardHeight），任何一帧都不错位
+                CGFloat h = XMAllocatedCardHeight(cmKey, collapsedNow, r, width);
                 CGFloat avail = cell.bounds.size.height - 4;
                 if (avail < 40) {
                     card.hidden = YES;
