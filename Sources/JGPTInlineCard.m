@@ -24,7 +24,8 @@ static const CGFloat kRegenGap = 8;
 // 前向声明（实现见下方 @implementation 之后）
 static NSString *XMCardHeightCacheKey(NSString *msgKey, BOOL collapsed, JGPTJudgeResult *r, CGFloat width);
 static CGFloat XMAllocatedCardHeight(NSString *msgKey, BOOL collapsed, JGPTJudgeResult *r, CGFloat width);
-static void XMSwipeCardHeightCache(NSString *msgKey);
+// 对外导出（JGPTEngine.m 手动解除折叠时 extern 调用它）
+void XMSwipeCardHeightCache(NSString *msgKey);
 
 static NSMutableDictionary<NSString *, NSNumber *> *XMHeightCache(void) {
     static NSMutableDictionary *d = nil;
