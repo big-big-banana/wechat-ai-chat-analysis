@@ -63,7 +63,8 @@ static NSString *XMTypeDesc(const char *enc) {
     // 额外：CMessageMgr 上「无参/单参、返回对象或数组」的方法单独标星，便于人工挑读取接口
     // （已在 dumpMethods 里按返回类型标注）
 
-    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/WeChatAIAnalysis"];
+    // 越狱机 WeChat 非沙盒，home 是 /var/mobile；硬编码避免 NSHomeDirectory 歧义
+    NSString *dir = @"/var/mobile/Documents/WeChatAIAnalysis";
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *path = [dir stringByAppendingPathComponent:@"probe_msgmgr.txt"];
     [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
