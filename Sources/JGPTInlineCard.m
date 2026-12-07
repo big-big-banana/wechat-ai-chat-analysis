@@ -22,6 +22,7 @@ static const CGFloat kRegenRowH = 30;
 static const CGFloat kRegenGap = 8;
 
 // 前向声明（实现见下方 @implementation 之后）
+static NSString *XMResultRenderSignature(JGPTJudgeResult *r);
 static NSString *XMCardHeightCacheKey(NSString *msgKey, BOOL collapsed, JGPTJudgeResult *r, CGFloat width);
 static CGFloat XMAllocatedCardHeight(NSString *msgKey, BOOL collapsed, JGPTJudgeResult *r, CGFloat width);
 // 对外导出（JGPTEngine.m 手动解除折叠时 extern 调用它）
@@ -32,6 +33,31 @@ static NSMutableDictionary<NSString *, NSNumber *> *XMHeightCache(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
     return d;
+}
+
+// 完整渲染指纹：覆盖所有真正会影响卡片显示内容 / 高度的字段。
+// 只要其中任何一个变化，就该重新 render 卡片 + 重新算高度，
+// 而不是只靠 humanRead.length + replies.hash 这种部分指纹
+//（intent / strategy / action / risk / shouldReply 单独变了会漏掉，
+//  表现为「内容其实更新了，但卡片还停在上一次的旧文字上」）。
+static NSString *XMResultRenderSignature(JGPTJudgeResult *r) {
+    if (!r) return @"nil";
+    NSMutableString *s = [NSMutableString string];
+    [s appendFormat:@"hr=%@|", r.humanRead ?: @""];
+    [s appendFormat:@"str=%@|", r.strategy ?: @""];
+    [s appendFormat:@"act=%@|", r.action ?: @""];
+    [s appendFormat:@"inten=%@|", r.intent ?: @""];
+    [s appendFormat:@"shrep=%@|", r.shouldReply ?: @""];
+    [s appendFormat:@"risk=%.0f|", r.risk];
+    [s appendFormat:@"stat=%@|", r.status ?: @""];
+    [s appendFormat:@"ph=%d|", r.placeholder];
+    for (id o in (r.intentOptions ?: @[])) {
+        if ([o isKindOfClass:[NSDictionary class]]) [s appendFormat:@"i=%@:%@;", o[@"label"] ?: @"", o[@"prob"] ?: @""];
+    }
+    NSArray *replies = r.replies ?: @[];
+    [s appendFormat:@"n=%lu|", (unsigned long)replies.count];
+    for (NSString *t in replies) [s appendFormat:@"r=%@;", t ?: @""];
+    return s;
 }
 
 
@@ -48,8 +74,6 @@ static NSMutableDictionary<NSString *, NSNumber *> *XMHeightCache(void) {
 @property (nonatomic, copy) NSString *msgKey;
 @property (nonatomic, assign) CGFloat measuredHeight;
 - (void)setCollapsed:(BOOL)collapsed;
-// 手动/自动 分析开始时调用：立刻解除该消息的折叠，避免占位卡只显示小条
-- (void)unpinCollapseForKey:(NSString *)key;
 // 折叠态固定高度（一条「▸ 展开分析」小条）
 + (CGFloat)collapsedHeight;
 - (void)render:(JGPTJudgeResult *)r width:(CGFloat)width messageKey:(NSString *)msgKey;
@@ -86,9 +110,13 @@ static void XMRelayoutChatListForCell(UIView *cell);
 
         // 折叠态：一条「▸ 展开分析」小条，点它展开（收起/展开的对称入口）
         _expandButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        [_expandButton setTitle:@"▸ 展开分析" forState:UIControlStateNormal];
+        // 去文字化：只留一个展开图标，不再显示「展开分析」字样；
+        // 保留 accessibilityLabel，不影响 VoiceOver / 可点区域
+        [_expandButton setImage:[UIImage systemImageNamed:@"chevron.down"] forState:UIControlStateNormal];
+        _expandButton.accessibilityLabel = @"展开分析";
         _expandButton.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
         [_expandButton setTitleColor:[JGPTCommon accentColor] forState:UIControlStateNormal];
+        [_expandButton setTintColor:[JGPTCommon accentColor]];
         _expandButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
         _expandButton.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 0);
         _expandButton.hidden = YES;
@@ -288,18 +316,8 @@ static UIFont *XMReplyFont(void) { return [UIFont systemFontOfSize:12.5]; }
     // 只用原始 messageKey 一把，和 XMCollapseActiveForWrap / handleTap 完全同源
     [e toggleCollapsedMessageKey:self.msgKey];
     XMSwipeCardHeightCache(self.msgKey);   // 展开时立刻清缓存，行高/卡片下一帧一起重算，不空出
-    [JGPTCommon toast:@"已展开" in:self.superview];
     // 同步重算，和 handleTap 一致，消除「缩回→让出」的两帧跳动
     XMRelayoutChatListForCell(self.superview);
-}
-
-- (void)unpinCollapseForKey:(NSString *)key {
-    // 分析开始（占位结果落缓存）前调用：如果这条消息之前被手动折叠过，
-    // 立刻解除，占位卡按展开态渲染完整高度，不用等后续流式内容到达。
-    if (!key.length) return;
-    JGPTEngine *e = [JGPTEngine shared];
-    if ([e isCollapsedMessageKey:key]) [e toggleCollapsedMessageKey:key];
-    XMSwipeCardHeightCache(key);
 }
 
 - (void)regenTapped:(UIButton *)sender {
@@ -333,10 +351,7 @@ static UIFont *XMReplyFont(void) { return [UIFont systemFontOfSize:12.5]; }
 static NSString *XMCardHeightCacheKey(NSString *msgKey, BOOL collapsed, JGPTJudgeResult *r, CGFloat width) {
     NSString *contentHash;
     if (collapsed) contentHash = @"collapsed";
-    else contentHash = [NSString stringWithFormat:@"%lu|%lu|%lu",
-                       (unsigned long)[[r.replies componentsJoinedByString:@"|"] hash],
-                       (unsigned long)r.humanRead.length,
-                       (unsigned long)(r.strategy.length + r.action.length + r.intent.length)];
+    else contentHash = XMResultRenderSignature(r);
     return [NSString stringWithFormat:@"H|%@|%@|%.0f", msgKey ?: @"", contentHash, width];
 }
 
@@ -620,7 +635,6 @@ static const void *kXMCollapseTapKey = &kXMCollapseTapKey;
     JGPTEngine *e = [JGPTEngine shared];
     [e toggleCollapsedMessageKey:card.msgKey];
     XMSwipeCardHeightCache(card.msgKey);   // 立即清该行缓存高度，下一帧 行高/卡片 一起重算，不滞后
-    [JGPTCommon toast:@"已收起" in:cell];
     // 同步重算：立刻对当前 cell 的 tableView 做 beginUpdates/endUpdates + layoutIfNeeded，
     // 让 行高 与 卡片布局 在同一帧完成，消除「让出空间→缩回」的两帧跳动。
     XMRelayoutChatListForCell(cell);
@@ -685,19 +699,13 @@ static void XMCellLayoutTrampoline(id obj, Class cls, SEL _cmd) {
                     card.autoresizingMask = UIViewAutoresizingFlexibleWidth;
                     objc_setAssociatedObject(obj, @"xb.inline.card", card, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 }
-                NSString *key = [NSString stringWithFormat:@"%@|%lu|%lu",
-                                 r.chatID, (unsigned long)[[r.replies componentsJoinedByString:@"|"] hash],
-                                 (unsigned long)r.humanRead.length];
+                NSString *key = [NSString stringWithFormat:@"%@|%@",
+                                 r.chatID, XMResultRenderSignature(r)];
                 if (![card.messageKey isEqualToString:key]) {
                     NSString *mk = [[JGPTWeChat shared] messageKey:wrap];
                     if (!mk.length) mk = [NSString stringWithFormat:@"%@|%@", r.chatID ?: @"", r.sourceText ?: @""];
                     [card render:r width:width messageKey:mk];
                     card.messageKey = key;
-                    // 占位/首帧内容刚落上来：如果这条消息之前被手动折叠过，
-                    // 立刻解除折叠再进下面的 setCollapsed，保证「分析完立刻显示完整卡片」
-                    // 而不是一直卡在一条展开小条上；只有 placeholder（还在分析）时
-                    // 才自动展开，已完成的旧结果尊重用户手动折叠的选择。
-                    if (r.placeholder) [card unpinCollapseForKey:card.msgKey];
                 }
                 if (card.superview != cell) [cell addSubview:card];
                 card.hidden = NO;
