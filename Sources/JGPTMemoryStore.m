@@ -132,7 +132,6 @@ static NSString * const kHistoryFile = @"history.json";
         if (last && [last[@"role"] isEqual:m[@"role"]] && [last[@"content"] isEqual:m[@"content"]]) continue;
         [cur addObject:m];
     }
-    while (cur.count > 40) [cur removeObjectAtIndex:0];
     self.history[wxid] = cur;
     [self persistHistory];
     [self.lock unlock];
@@ -159,6 +158,15 @@ static NSString * const kHistoryFile = @"history.json";
         if (text.length) [lines addObject:[NSString stringWithFormat:@"%@：%@", role, text]];
     }
     return [lines componentsJoinedByString:@"\n"];
+}
+
+// 只读窗口：取最近 limit 条（不裁剪存储），供上下文构建用；
+// limit <= 0 表示取全部。原始记录永不因为窗口/预算被删。
+- (NSArray<NSDictionary *> *)recentHistoryFor:(NSString *)wxid limit:(NSInteger)limit {
+    NSArray<NSDictionary *> *h = [self historyFor:wxid];
+    if (!h.count || limit <= 0) return h;
+    if ((NSInteger)h.count <= limit) return h;
+    return [h subarrayWithRange:NSMakeRange((NSInteger)h.count - limit, limit)];
 }
 
 - (BOOL)shouldSummarize:(NSString *)wxid {
