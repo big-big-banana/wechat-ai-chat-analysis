@@ -76,18 +76,31 @@ static NSString *XMFormatHistoryLines(NSArray<NSDictionary *> *lines) {
     pkg.currentMessageWasDeduplicated = deduped.count < raw.count;
 
     // Token 预算：只在给了预算时做二次裁剪（按最新优先，从老往新截掉超预算的部分）
-    if (tokenBudget > 0 && deduped.count > 1) {
-        NSMutableArray *kept = [NSMutableArray array];
-        NSInteger used = 0;
+    if (tokenBudget > 0 && deduped.count > 0) {
+        // 语义：总预算包含当前消息 + note 摘要的余量，剩下才分给历史；
+        // 从最新一条往前贪心装，装不下就停（保留最新，丢弃最旧）。
         NSInteger reserve = XMTokenEstimate(currentMessage) + 400; // 当前消息 + note 摘要的余量
-        for (NSInteger i = (NSInteger)deduped.count - 1; i >= 0; i--) {
-            NSDictionary *m = deduped[i];
-            NSInteger cost = XMTokenEstimate(JGPTString(m[@"content"])) + 4; // 角色前缀开销
-            if (used + cost > tokenBudget - reserve) break;
-            [kept insertObject:m atIndex:0];
-            used += cost;
+        NSInteger budgetForHistory = tokenBudget - reserve;
+        if (budgetForHistory <= 0) {
+            // 预算连当前消息+note 都不够，历史直接不放进去了（只留一条最新的作为兜底，避免全空）
+            deduped = @[deduped.lastObject];
+        } else {
+            NSMutableArray *kept = [NSMutableArray array];
+            NSInteger used = 0;
+            BOOL newestKept = NO;
+            for (NSInteger i = (NSInteger)deduped.count - 1; i >= 0; i--) {
+                NSDictionary *m = deduped[i];
+                NSInteger cost = XMTokenEstimate(JGPTString(m[@"content"])) + 4; // 角色前缀开销
+                if (!newestKept || used + cost <= budgetForHistory) {
+                    [kept insertObject:m atIndex:0];
+                    used += cost;
+                    newestKept = YES;
+                } else {
+                    break; // 已经放不下，且最新一条必然已保留（第一条 i 就是最新的）
+                }
+            }
+            deduped = kept.count ? kept : @[deduped.lastObject];
         }
-        if (kept.count) deduped = kept;
     }
 
     pkg.history = XMFormatHistoryLines(deduped);
