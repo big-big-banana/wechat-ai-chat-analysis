@@ -1,5 +1,19 @@
 #import "JGPTPrompts.h"
 #import "JGPTModels.h"
+#import "JGPTContextPackage.h"
+
+// 老签名保留做转发（目前没有外部调用者，纯粹为了将来若有其它模块直接拼 Prompt
+// 时不会瞬间全挂；统一推荐走 WithPackage 版本）
+static JGPTContextPackage *XMPkgFromLegacy(NSString *chatID, NSString *current, NSString *history, JGPTMemoryNote *note) {
+    JGPTContextPackage *p = [[JGPTContextPackage alloc] init];
+    p.chatID = chatID;
+    p.currentMessage = current;
+    p.history = history ?: @"";
+    p.memoryNote = note;
+    p.taskType = JGPTContextTaskJudge;
+    p.currentMessageWasDeduplicated = NO;
+    return p;
+}
 
 @implementation JGPTPrompts
 
@@ -39,16 +53,24 @@
                         note:(JGPTMemoryNote *)note
                      contact:(NSString *)contact
                        group:(BOOL)isGroup {
+    return [self judgeUserPromptWithPackage:XMPkgFromLegacy(nil, text, history, note) contact:contact group:isGroup];
+}
+
++ (NSString *)judgeUserPromptWithPackage:(JGPTContextPackage *)pkg
+                                 contact:(NSString *)contact
+                                   group:(BOOL)isGroup {
     NSMutableString *p = [NSMutableString string];
     [p appendString:@"【场景】微信 "];
     [p appendString:isGroup ? @"群聊" : @"私聊"];
     if (contact.length) [p appendFormat:@"，对方：%@", contact];
     [p appendString:@"\n"];
 
-    NSString *brief = [note brief];
+    NSString *brief = [pkg.memoryNote brief];
     if (brief.length) [p appendFormat:@"【相处笔记】\n%@\n", brief];
-    if (history.length) [p appendFormat:@"【最近对话】\n%@\n", history];
-    [p appendFormat:@"【对方刚发来】%@\n", text];
+    if (pkg.history.length) [p appendFormat:@"【最近对话】\n%@\n", pkg.history];
+    // currentMessage 是「对方刚发来的那一条」，历史里已经确认不含它（Builder 做过去重），
+    // 这里直接放，不用再判断一次「它是不是已经在 history 里了」
+    [p appendFormat:@"【对方刚发来】%@\n", pkg.currentMessage ?: @""];
 
     // humanRead 第一个写：插件是流式解析，用户能看着这几句一点点长出来。
     [p appendString:@"\n【输出 JSON 字段】（严格按下面顺序输出）\n"
@@ -92,17 +114,29 @@
                     tones:(NSArray<NSString *> *)tones
                   realTone:(BOOL)realTone
                     count:(NSInteger)count {
+    JGPTContextPackage *pkg = XMPkgFromLegacy(result.chatID, result.sourceText, history, note);
+    pkg.taskType = JGPTContextTaskDraft;
+    return [self draftPromptWithResult:result package:pkg tones:tones realTone:realTone count:count];
+}
+
++ (NSString *)draftPromptWithResult:(JGPTJudgeResult *)result
+                             package:(JGPTContextPackage *)pkg
+                               tones:(NSArray<NSString *> *)tones
+                             realTone:(BOOL)realTone
+                                count:(NSInteger)count {
     if (count < 1) count = 4;
     if (count > 10) count = 10;
     NSMutableString *p = [NSMutableString string];
     [p appendFormat:@"你在替用户在微信里回消息。写 %ld 条可以直接发送的回复。\n", (long)count];
     if (tones.count) [p appendFormat:@"人设/话术方向：%@\n", [tones componentsJoinedByString:@"、"]];
     if (realTone) [p appendString:@"话术只定方向，落笔要像用户自己说话：短句、口语、少标点堆叠、不用书面语，不要每条都带表情。\n"];
+    // 判断层结论直接来自 result（同一份对象），不走 history 通道 ——
+    // 避免「历史里已经含了这条回复的旧版本」和「判断字段又复述一遍」的双重信息
     if (result.intent.length) [p appendFormat:@"对方意图：%@；情绪：%@；风险：%.0f/10\n", result.intent, result.mood ?: @"", result.risk];
     if (result.action.length) [p appendFormat:@"这一轮最佳动作：%@\n", result.action];
     if (result.humanRead.length) [p appendFormat:@"读心结论：%@\n", result.humanRead];
-    if (note.brief.length) [p appendFormat:@"相处笔记：\n%@\n", note.brief];
-    if (history.length) [p appendFormat:@"最近对话：\n%@\n", history];
+    if ([pkg.memoryNote brief].length) [p appendFormat:@"相处笔记：\n%@\n", [pkg.memoryNote brief]];
+    if (pkg.history.length) [p appendFormat:@"最近对话：\n%@\n", pkg.history];
     if (result.sourceText.length) [p appendFormat:@"要回的消息：「%@」\n", result.sourceText];
     if ([result.shouldReply containsString:@"先想清楚"])
         [p appendFormat:@"判断层认为这条可以先想清楚再回：%ld 条都要给，但不要急着推进关系。\n", (long)count];

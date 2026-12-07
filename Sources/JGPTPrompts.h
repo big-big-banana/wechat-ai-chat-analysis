@@ -2,6 +2,7 @@
 
 @class JGPTJudgeResult;
 @class JGPTMemoryNote;
+@class JGPTContextPackage;
 
 @interface JGPTPrompts : NSObject
 
@@ -29,6 +30,18 @@
                     tones:(NSArray<NSString *> *)tones
                   realTone:(BOOL)realTone
                     count:(NSInteger)count;
+
+// 新入口：直接吃 JGPTContextBuilder 产出的完整上下文包，
+// 不再让调用方自己拼 text + history 两个裸字符串（避免重复注入 / 顺序错乱）。
++ (NSString *)judgeUserPromptWithPackage:(JGPTContextPackage *)pkg
+                                contact:(NSString *)contact
+                                  group:(BOOL)isGroup;
+
++ (NSString *)draftPromptWithResult:(JGPTJudgeResult *)result
+                             package:(JGPTContextPackage *)pkg
+                               tones:(NSArray<NSString *> *)tones
+                             realTone:(BOOL)realTone
+                                count:(NSInteger)count;
 
 + (NSString *)memoryUpdatePrompt:(JGPTMemoryNote *)note
                        transcript:(NSString *)transcript;

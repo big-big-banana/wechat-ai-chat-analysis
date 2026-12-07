@@ -8,6 +8,7 @@
 #import "JGPTCommon.h"
 #import "JGPTInlineCard.h"
 #import "JGPTMediaLog.h"
+#import "JGPTContextBuilder.h"
 
 // JGPTInlineCard.m 里的高度缓存失效函数（手动解除折叠时同步调用）
 extern void XMSwipeCardHeightCache(NSString *msgKey);
@@ -270,7 +271,6 @@ static NSString *XMChatOfWrapLocal(id wrap) {
 
 - (void)runPipelineFor:(NSString *)text chat:(NSString *)chat note:(JGPTMemoryNote *)note key:(NSString *)key {
     JGPTConfig *c = [JGPTConfig shared];
-    NSString *history = [[JGPTMemoryStore shared] historyTextFor:chat limit:MAX(c.contextLines, 6)];
     BOOL isGroup = [[JGPTWeChat shared] isGroup:chat];
 
     JGPTJudgeResult *result = [self placeholderJudge:text chat:chat];
@@ -286,7 +286,8 @@ static NSString *XMChatOfWrapLocal(id wrap) {
             [self finish:result chat:chat note:note];
             return;
         }
-        NSString *prompt = [JGPTPrompts draftPrompt:result note:note history:history tones:c.tones realTone:c.realTone count:c.replyCount];
+        JGPTContextPackage *draftPkg = [JGPTContextBuilder packageForDraft:result chatID:chat windowLines:MAX(c.contextLines, 6)];
+        NSString *prompt = [JGPTPrompts draftPromptWithResult:result package:draftPkg tones:c.tones realTone:c.realTone count:c.replyCount];
         // 流式起草：边生成边把已经完整的建议回复推进卡片，看起来是逐条冒出来的。
         __block NSInteger lastCount = 0;
         __block JGPTStream *stream = nil;
@@ -319,7 +320,8 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     }
 
     NSString *sys = [JGPTPrompts judgeSystemPrompt];
-    NSString *usr = [JGPTPrompts judgeUserPrompt:text history:history note:note contact:note.displayName group:isGroup];
+    JGPTContextPackage *judgePkg = [JGPTContextBuilder packageForJudge:text chatID:chat windowLines:MAX(c.contextLines, 6)];
+    NSString *usr = [JGPTPrompts judgeUserPromptWithPackage:judgePkg contact:note.displayName group:isGroup];
     __block NSString *lastHumanRead = nil;
 
     // 判官也走流式：humanRead 排在 JSON 第一位，
@@ -578,9 +580,8 @@ static NSString *XMChatOfWrapLocal(id wrap) {
 - (void)regenerate:(JGPTJudgeResult *)result completion:(void (^)(JGPTJudgeResult *))completion {
     if (!result) return;
     JGPTConfig *c = [JGPTConfig shared];
-    JGPTMemoryNote *note = [[JGPTMemoryStore shared] noteFor:result.chatID];
-    NSString *history = [[JGPTMemoryStore shared] historyTextFor:result.chatID limit:MAX(c.contextLines, 6)];
-    NSString *prompt = [JGPTPrompts draftPrompt:result note:note history:history tones:c.tones realTone:c.realTone count:c.replyCount];
+    JGPTContextPackage *pkg = [JGPTContextBuilder packageForDraft:result chatID:result.chatID windowLines:MAX(c.contextLines, 6)];
+    NSString *prompt = [JGPTPrompts draftPromptWithResult:result package:pkg tones:c.tones realTone:c.realTone count:c.replyCount];
     result.replies = @[];
     result.status = @"streaming";
 
@@ -625,14 +626,10 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     if (!c.apiKey.length && c.currentNeedsKey) return;
     if (![[JGPTMemoryStore shared] shouldSummarize:chat]) return;
 
-    NSArray *recent = [[JGPTMemoryStore shared] historyFor:chat];
-    NSMutableArray *lines = [NSMutableArray array];
-    for (NSDictionary *m in recent) {
-        NSString *role = [m[@"role"] isEqualToString:@"assistant"] ? @"我" : @"对方";
-        if (JGPTString(m[@"content"]).length)
-            [lines addObject:[NSString stringWithFormat:@"%@：%@", role, m[@"content"]]];
-    }
-    NSString *transcript = [lines componentsJoinedByString:@"\n"];
+    // 记忆增量更新是独立任务类型：看全量历史（不做单条突出、不做当前消息去重），
+    // 统一走 JGPTContextBuilder 的 Memory 入口，方便以后换成检索式 transcript
+    JGPTContextPackage *pkg = [JGPTContextBuilder packageForMemoryUpdate:chat windowLines:0];
+    NSString *transcript = pkg.history;
     NSString *prompt = [JGPTPrompts memoryUpdatePrompt:note transcript:transcript];
 
     [[JGPTClient shared] chatWithSystem:@"你只输出 JSON。" user:prompt laneName:@"chat"
@@ -748,19 +745,20 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     [[NSNotificationCenter defaultCenter] postNotificationName:JGPTResultNotification object:result];
     [JGPTInlineCard refreshVisibleChatList];
 
-    NSString *history = [[JGPTMemoryStore shared] historyTextFor:chat limit:MAX(c.contextLines, 6)];
     BOOL isGroup = [w isGroup:chat];
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSString *sys = [JGPTPrompts judgeSystemPrompt];
-        NSString *usr = [JGPTPrompts judgeUserPrompt:text history:history note:note contact:note.displayName group:isGroup];
+        JGPTContextPackage *judgePkg = [JGPTContextBuilder packageForJudge:text chatID:chat windowLines:MAX(c.contextLines, 6)];
+        NSString *usr = [JGPTPrompts judgeUserPromptWithPackage:judgePkg contact:note.displayName group:isGroup];
         NSString *publishKey = key.length ? key : [NSString stringWithFormat:@"%@|%@", chat, text];
         __block NSString *lastHumanRead = nil;
 
         void (^afterJudge)(void) = ^{
             dispatch_async(dispatch_get_main_queue(), ^{
-                NSString *prompt = [JGPTPrompts draftPrompt:result note:note history:history
-                                                     tones:c.tones realTone:c.realTone count:c.replyCount];
+                JGPTContextPackage *draftPkg = [JGPTContextBuilder packageForDraft:result chatID:chat windowLines:MAX(c.contextLines, 6)];
+                NSString *prompt = [JGPTPrompts draftPromptWithResult:result package:draftPkg
+                                                        tones:c.tones realTone:c.realTone count:c.replyCount];
                 __block NSInteger lastCount = 0;
                 [JGPTStream startWithSystem:@"你只输出纯文本，一行一条。"
                                         user:prompt
