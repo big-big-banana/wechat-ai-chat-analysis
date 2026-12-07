@@ -860,7 +860,7 @@ static void XMInstallChatLifecycleHooks(void) {
         }
         [[JGPTAssistantPanel sharedPanel] detachNavBarButton];
     } @catch (NSException *e) {
-        JGPTLog(@"tick exception %@", e);
+        JGPTLog(@"定时刷新异常 %@", e);
     }
 }
 

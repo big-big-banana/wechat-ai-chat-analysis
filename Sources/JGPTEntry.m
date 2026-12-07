@@ -39,7 +39,7 @@ static void hook_AsyncOnAddMsg(id self, SEL _cmd, id chatName, id msgWrap) {
         }
         [[JGPTEngine shared] handleIncoming:msgWrap chatName:session];
     } @catch (NSException *e) {
-        JGPTLog(@"AsyncOnAddMsg exception %@", e);
+        JGPTLog(@"新消息处理异常（AsyncOnAddMsg）%@", e);
     }
     inHandle = NO;
     XMHookGuardLeave();

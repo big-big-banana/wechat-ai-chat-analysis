@@ -110,7 +110,7 @@ static NSString *XMFormatHistoryLines(NSArray<NSDictionary *> *lines) {
                       + XMTokenEstimate(pkg.currentMessage)
                       + XMTokenEstimate([pkg.memoryNote brief] ?: @"");
 
-    JGPTLog(@"[ContextBuilder] task=%ld chat=%@ window=%ld raw=%lu dedup=%d historyTokens≈%ld budget=%ld",
+    JGPTLog(@"[上下文构建] 任务=%ld 会话=%@ 窗口=%ld 原始条数=%lu 已去重=%d 估算Token≈%ld 预算=%ld",
              (long)task, chatID, (long)windowLines, (unsigned long)raw.count,
              pkg.currentMessageWasDeduplicated, (long)pkg.tokenEstimate, (long)tokenBudget);
 

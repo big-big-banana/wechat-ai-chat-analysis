@@ -306,7 +306,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
             NSArray *replies = [self repliesFromFinalText:accumulated];
             if (replies.count) result.replies = replies;
             else if (!result.replies.count)
-                JGPTLog(@"draft failed: %@", error.localizedDescription);
+                JGPTLog(@"起草失败：%@", error.localizedDescription);
             result.status = @"ok";
             [self finish:result chat:chat note:note];
         }];
@@ -349,7 +349,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
             draft();
             return;
         }
-        JGPTLog(@"judge stream failed: %@ / %@", error.localizedDescription, accumulated);
+        JGPTLog(@"判断（流式）失败：%@ / %@", error.localizedDescription, accumulated);
         // 流式拿不到可用 JSON：退一次普通请求，仍然不行再用占位文案。
         [[JGPTClient shared] chatWithSystem:sys user:usr laneName:@"chat" temperature:-1 maxTokens:0
                                  completion:^(NSDictionary *json, NSString *raw, NSError *e2) {
@@ -362,7 +362,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
             } else {
                 result.humanRead = result.humanRead.length ? result.humanRead
                                                            : @"这条没能分析出来，检查一下 Key 或接口线路。";
-                JGPTLog(@"judge failed: %@ / %@", e2.localizedDescription, raw);
+                JGPTLog(@"判断失败：%@ / %@", e2.localizedDescription, raw);
             }
             result.placeholder = NO;
             result.status = @"judged";

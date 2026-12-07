@@ -68,7 +68,7 @@ static NSString *XMTypeDesc(const char *enc) {
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *path = [dir stringByAppendingPathComponent:@"probe_msgmgr.txt"];
     [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSLog(@"[probe] wrote %@", path);
+    NSLog(@"[方法表探测] 已写入 %@", path);
 }
 
 + (void)dumpMethods:(Class)c into:(NSMutableString *)out {

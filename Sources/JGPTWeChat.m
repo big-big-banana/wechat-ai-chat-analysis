@@ -157,7 +157,7 @@ static NSString *JGPTStr(id obj, NSString *key) {
                     ((void (*)(id, SEL, id, id))objc_msgSend)(mgr, send, text, wxid);
             }
         } @catch (NSException *e) {
-            JGPTLog(@"sendText exception %@", e);
+            JGPTLog(@"发文字消息异常 %@", e);
         }
     });
 }
@@ -361,9 +361,9 @@ static NSString *JGPTStr(id obj, NSString *key) {
         if (!mgr || ![mgr respondsToSelector:sel]) return;
         ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, sel, @"微信 AI 会话分析", @"2.7.6", @"JGPTMainVC");
         registered = YES;
-        JGPTLog(@"plugin entry registered");
+        JGPTLog(@"插件入口已注册");
     } @catch (NSException *e) {
-        JGPTLog(@"register exception %@", e);
+        JGPTLog(@"注册插件异常 %@", e);
     }
 }
 
@@ -404,7 +404,7 @@ static NSString *JGPTStr(id obj, NSString *key) {
                         if ([item valueForKey:key]) [item setValue:@"微信 AI 会话分析" forKey:key];
                     } @catch (__unused NSException *e) {}
                 }
-                JGPTLog(@"renamed legacy plugin entry: %@", title);
+                JGPTLog(@"已重命名旧版插件入口：%@", title);
             }
             if ([list respondsToSelector:NSSelectorFromString(@"reloadData")])
                 ((void (*)(id, SEL))objc_msgSend)(list, NSSelectorFromString(@"reloadData"));
@@ -439,14 +439,14 @@ static NSString *JGPTStr(id obj, NSString *key) {
                         } @catch (__unused NSException *e) {}
                     }
                     changed = YES;
-                    JGPTLog(@"renamed plugin entry via %@: %@", name, title);
+                    JGPTLog(@"已通过 %@ 重命名插件入口：%@", name, title);
                 }
-                if (changed) JGPTLog(@"plugin collection %@ sanitized", name);
+                if (changed) JGPTLog(@"已清理插件集合 %@", name);
             } @catch (__unused NSException *e) {}
         }
         if (methods) free(methods);
     } @catch (NSException *e) {
-        JGPTLog(@"rename legacy exception %@", e);
+        JGPTLog(@"重命名旧版入口异常 %@", e);
     }
 }
 
@@ -555,7 +555,7 @@ static NSString *JGPTStr(id obj, NSString *key) {
         ((void (*)(id, SEL, id, id))objc_msgSend)(mgr, NSSelectorFromString(@"AddMsg:MsgWrap:"), wxid, wrap);
         return YES;
     } @catch (NSException *e) {
-        JGPTLog(@"send image exception %@", e);
+        JGPTLog(@"发图异常 %@", e);
         [JGPTMediaLog logStage:@"发图失败" ok:NO text:@"异常" detail:e.reason ?: @""];
     }
     return NO;
@@ -617,7 +617,7 @@ static NSString *JGPTStr(id obj, NSString *key) {
         ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, addVideo, me, wxid, info);
         return YES;
     } @catch (NSException *e) {
-        JGPTLog(@"send video exception %@", e);
+        JGPTLog(@"发视频异常 %@", e);
         [JGPTMediaLog logStage:@"发视频失败" ok:NO text:@"异常" detail:e.reason ?: @""];
     }
     return NO;
