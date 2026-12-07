@@ -30,4 +30,9 @@
                               windowLines:(NSInteger)windowLines
                                tokenBudget:(NSInteger)tokenBudget;
 
+// 完整分析任务（未来的深度复盘 / 多年关系梳理）：把全部当前有效记忆（事实 + 推断分组）带进去
++ (JGPTContextPackage *)packageForFullAnalysis:(NSString *)currentMessage
+                                          chatID:(NSString *)chatID
+                                       windowLines:(NSInteger)windowLines;
+
 @end

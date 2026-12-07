@@ -24,6 +24,8 @@ WeChatAIAnalysis_FILES = \
 	Sources/JGPTPrompts.m \
 	Sources/JGPTContextPackage.m \
 	Sources/JGPTContextBuilder.m \
+	Sources/JGPTMemoryExtractor.m \
+	Sources/JGPTMemoryResolver.m \
 	Sources/JGPTClient.m \
 	Sources/JGPTStream.m \
 	Sources/JGPTMemoryStore.m \

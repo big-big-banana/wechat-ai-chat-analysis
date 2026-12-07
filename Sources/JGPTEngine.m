@@ -9,6 +9,8 @@
 #import "JGPTInlineCard.h"
 #import "JGPTMediaLog.h"
 #import "JGPTContextBuilder.h"
+#import "JGPTMemoryExtractor.h"
+#import "JGPTMemoryResolver.h"
 
 // JGPTInlineCard.m 里的高度缓存失效函数（手动解除折叠时同步调用）
 extern void XMSwipeCardHeightCache(NSString *msgKey);
@@ -23,9 +25,12 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
 @property (nonatomic, strong) NSMutableSet<NSString *> *seen;
 // 流式过程中节流刷新（每个 token 都刷新列表会卡、也会把列表顶来顶去）
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *publishTimes;
+// 长期记忆提取节流：同一个会话 5 分钟内最多提一次，避免每条消息都打一次模型
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *lastExtraction;
 @property (nonatomic, strong) NSRecursiveLock *lock;
 @property (nonatomic, copy) NSString *lastChat;
 - (void)lockAndStore:(JGPTJudgeResult *)result key:(NSString *)key;
+- (void)extractAndStoreLongTermMemoriesForChat:(NSString *)chat;
 @end
 
 static NSString *XMChatOfWrapLocal(id wrap) {
@@ -58,6 +63,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
         _manualKeys = [NSMutableSet set];
         _collapsedKeys = [NSMutableSet set];
         _publishTimes = [NSMutableDictionary dictionary];
+        _lastExtraction = [NSMutableDictionary dictionary];
         _lock = [[NSRecursiveLock alloc] init];
     }
     return self;
@@ -262,7 +268,8 @@ static NSString *XMChatOfWrapLocal(id wrap) {
 
     [[NSNotificationCenter defaultCenter] postNotificationName:JGPTResultNotification object:local];
     [JGPTInlineCard refreshVisibleChatList];
-    [[JGPTMemoryStore shared] appendHistory:@[@{@"role": @"user", @"content": text}] for:chat];
+    // 带上这条消息的 messageKey，供长期记忆「来源消息追溯」用
+    [[JGPTMemoryStore shared] appendHistory:@[@{@"role": @"user", @"content": text}] for:chat messageKey:key];
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         [self runPipelineFor:text chat:chat note:note key:key];
@@ -543,6 +550,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
         [self autoReplyIfNeeded:result chat:chat];
     });
     [self updateMemory:note chat:chat];
+    [self extractAndStoreLongTermMemoriesForChat:chat];
 }
 
 - (void)autoReplyIfNeeded:(JGPTJudgeResult *)result chat:(NSString *)chat {
@@ -834,6 +842,45 @@ static NSString *XMChatOfWrapLocal(id wrap) {
         if (self.messageCache.count > 300) [self.messageCache removeAllObjects];
         [self.lock unlock];
     }
+}
+
+// 长期记忆：分析完成后，异步从「最近的对话」里提取候选记忆，交给 Resolver 判断
+// 是新增/更新/替代/标争议，最后由 Store 落库。不阻塞当前回复流程。
+- (void)extractAndStoreLongTermMemoriesForChat:(NSString *)chat {
+    if (!chat.length) return;
+    JGPTConfig *c = [JGPTConfig shared];
+    if (!c.memoryEnabled) return;
+
+    [self.lock lock];
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval last = [self.lastExtraction[chat] doubleValue];
+    BOOL due = (now - last) > 300; // 5 分钟节流
+    if (due) self.lastExtraction[chat] = @(now);
+    [self.lock unlock];
+    if (!due) return;
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        JGPTMemoryStore *store = [JGPTMemoryStore shared];
+        // 提取用的窗口：比实时回复窗口大一些（长期记忆关心的是"这段时间发生了什么"，
+        // 不是只看最近 3~6 条），取最近 30 条原始记录
+        NSArray *transcript = [store recentHistoryFor:chat limit:30];
+        if (!transcript.count) return;
+
+        NSArray *existing = [store activeItemsForChatID:chat];
+        [JGPTMemoryExtractor extractFromTranscript:transcript chatID:chat existing:existing completion:^(NSArray *candidates, NSError *error) {
+            if (error || !candidates.count) return;
+
+            NSMutableArray *ops = [NSMutableArray array];
+            for (JGPTMemoryItem *candidate in candidates) {
+                NSArray *resolved = [JGPTMemoryResolver resolveCandidate:candidate relatedMemories:existing];
+                [ops addObjectsFromArray:resolved];
+            }
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [store applyMemoryOps:ops];
+            });
+        }];
+    });
 }
 
 #pragma mark - 媒体指令

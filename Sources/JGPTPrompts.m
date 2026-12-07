@@ -68,12 +68,26 @@ static JGPTContextPackage *XMPkgFromLegacy(NSString *chatID, NSString *current, 
     NSString *brief = [pkg.memoryNote brief];
     if (brief.length) [p appendFormat:@"【相处笔记】\n%@\n", brief];
     if (pkg.history.length) [p appendFormat:@"【最近对话】\n%@\n", pkg.history];
+    // 结构化长期记忆（第一阶段之后新增的事实库），和旧的整段摘要【相处笔记】并存：
+    // 事实类单独一段（明确告诉模型这是"之前确认过的事"，可以当判断依据），
+    // 推断类（如果这次任务带的话）单独再一段，标注清楚"只是推测，不确定"
+    if (pkg.longTermMemories.count) {
+        [p appendString:@"【之前确认过的事实】\n"];
+        for (JGPTMemoryItem *m in pkg.longTermMemories) [p appendFormat:@"· %@\n", m.content];
+        [p appendString:@"\n"];
+    }
+    if (pkg.longTermInferences.count) {
+        [p appendString:@"【对 ta 的一些推测（不确定，仅作参考，别当事实用）】\n"];
+        for (JGPTMemoryItem *m in pkg.longTermInferences) [p appendFormat:@"· %@\n", m.content];
+        [p appendString:@"\n"];
+    }
     // currentMessage 是「对方刚发来的那一条」，历史里已经确认不含它（Builder 做过去重），
     // 这里直接放，不用再判断一次「它是不是已经在 history 里了」
     [p appendFormat:@"【对方刚发来】%@\n", pkg.currentMessage ?: @""];
     // 明确告诉模型：上面几块是「背景材料」，不是要你复述/总结的对象；
     // 任务是基于它们做判断，输出必须落在 JSON 字段里，而不是把对话原文搬回去。
-    [p appendString:@"以上【相处笔记】【最近对话】只是背景材料，帮你理解语境，不是要你复述、总结或引用它们。\n"
+    [p appendString:@"以上【相处笔记】【最近对话】【之前确认过的事实】都只是背景材料，帮你理解语境，不是要你复述、总结或引用它们；"
+                    @"「对 ta 的一些推测」那段更是要小心，那只是猜测，不能当成事实去下判断。"
                     @"你的任务是先读懂【对方刚发来】这一条（结合前面的对话判断 ta 此刻真正在说的是什么），再回答下面的 JSON 字段；不要把对话内容本身当答案写出来。\n"];
 
     // humanRead 第一个写：插件是流式解析，用户能看着这几句一点点长出来。
@@ -141,10 +155,18 @@ static JGPTContextPackage *XMPkgFromLegacy(NSString *chatID, NSString *current, 
     if (result.humanRead.length) [p appendFormat:@"读心结论：%@\n", result.humanRead];
     if ([pkg.memoryNote brief].length) [p appendFormat:@"相处笔记：\n%@\n", [pkg.memoryNote brief]];
     if (pkg.history.length) [p appendFormat:@"最近对话：\n%@\n", pkg.history];
+    if (pkg.longTermMemories.count) {
+        [p appendString:@"之前确认过的事实（关于 ta 的稳定信息，不是这次对话的内容）：\n"];
+        for (JGPTMemoryItem *m in pkg.longTermMemories) [p appendFormat:@"· %@\n", m.content];
+    }
+    if (pkg.longTermInferences.count) {
+        [p appendString:@"对 ta 的一些推测（不确定，写回复时别太当真）：\n"];
+        for (JGPTMemoryItem *m in pkg.longTermInferences) [p appendFormat:@"· %@\n", m.content];
+    }
     if (result.sourceText.length) [p appendFormat:@"要回的消息：「%@」\n", result.sourceText];
     // 明确「背景材料 vs 要回的话」的边界，防止模型把整段历史/读心结论
     // 当成回复内容本身吐出来（重复上下文、忽视「要回的消息」这一条）
-    [p appendString:@"「相处笔记」「最近对话」「对方意图/情绪/风险/读心结论」都只是帮你判断语境的背景，不是回复内容本身；\n"
+    [p appendString:@"「相处笔记」「最近对话」「之前确认过的事实」「对 ta 的一些推测」「对方意图/情绪/风险/读心结论」都只是帮你判断语境的背景，不是回复内容本身；\n"
                     @"回复必须针对「要回的消息」这一条直接写，不要复述、总结或引用上面的对话和分析。\n"];
     if ([result.shouldReply containsString:@"先想清楚"])
         [p appendFormat:@"判断层认为这条可以先想清楚再回：%ld 条都要给，但不要急着推进关系。\n", (long)count];
