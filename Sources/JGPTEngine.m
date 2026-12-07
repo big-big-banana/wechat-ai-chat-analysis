@@ -9,6 +9,9 @@
 #import "JGPTInlineCard.h"
 #import "JGPTMediaLog.h"
 
+// JGPTInlineCard.m 里的高度缓存失效函数（手动解除折叠时同步调用）
+extern void XMSwipeCardHeightCache(NSString *msgKey);
+
 @interface JGPTEngine ()
 @property (nonatomic, strong) NSMutableDictionary<NSString *, JGPTJudgeResult *> *cache;
 // 手动长按分析过的消息（会话开关关着也要显示卡片）
@@ -239,6 +242,16 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     local.messageKey = key;
     if (closing) local.detail = @"closing";
     [self cacheResult:local];
+    // 新消息自动分析：默认折叠成一条「▸ 展开分析」小条，不打断当前阅读；
+    // 只有手动长按分析才保持展开（见 analyzeMessage: 里的解除折叠逻辑）。
+    // 这里直接「确保折叠」而不是 toggle：如果这条 key 之前已被手动展开过，
+    // 也不要把旧状态带进新的一条消息。
+    if (key.length) {
+        [self.lock lock];
+        [self.collapsedKeys addObject:key];
+        if (self.collapsedKeys.count > 400) [self.collapsedKeys removeAllObjects];
+        [self.lock unlock];
+    }
     [self.lock lock];
     self.lastIncoming[chat] = msgWrap;
     self.lastChat = chat;
@@ -722,6 +735,15 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     result.status = @"streaming";
     result.replies = @[];
     [self lockAndStore:result key:key];
+    // 手动分析这条消息前，先确认它不在折叠集合里：
+    // 之前手动收起过的消息，重分析时占位卡会一直只显示 30pt 小条，
+    // 用户看到的是「点完分析很久都不出完整卡片」。这里直接解除折叠。
+    if (key.length) {
+        [self.lock lock];
+        [self.collapsedKeys removeObject:key];
+        [self.lock unlock];
+        XMSwipeCardHeightCache(key);   // 行高缓存同步失效，下一帧就按展开态算
+    }
     [JGPTCommon toast:@"正在分析这一条…"];
     [[NSNotificationCenter defaultCenter] postNotificationName:JGPTResultNotification object:result];
     [JGPTInlineCard refreshVisibleChatList];
@@ -755,6 +777,9 @@ static NSString *XMChatOfWrapLocal(id wrap) {
                     if (replies.count) result.replies = replies;
                     result.status = @"ok";
                     [self publishResult:result key:publishKey minInterval:0];
+                    // 手动分析全部结束：再刷一遍列表，保证 行高/卡片 按最终
+                    // 「展开 + 完整内容」状态重排，不会出现「分析完不显示完整卡」。
+                    [JGPTInlineCard refreshVisibleChatList];
                 }];
             });
         };

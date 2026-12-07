@@ -47,6 +47,8 @@ static NSMutableDictionary<NSString *, NSNumber *> *XMHeightCache(void) {
 @property (nonatomic, copy) NSString *msgKey;
 @property (nonatomic, assign) CGFloat measuredHeight;
 - (void)setCollapsed:(BOOL)collapsed;
+// 手动/自动 分析开始时调用：立刻解除该消息的折叠，避免占位卡只显示小条
+- (void)unpinCollapseForKey:(NSString *)key;
 // 折叠态固定高度（一条「▸ 展开分析」小条）
 + (CGFloat)collapsedHeight;
 - (void)render:(JGPTJudgeResult *)r width:(CGFloat)width messageKey:(NSString *)msgKey;
@@ -219,26 +221,11 @@ static UIFont *XMReplyFont(void) { return [UIFont systemFontOfSize:12.5]; }
         : 0;
     CGFloat replyY = kCardPadY + ceil(textH) + 10;
     self.replyStack.frame = CGRectMake(kCardPadX, replyY, textW, replies);
-    self.regenButton.hidden = (replies <= 0);
     self.regenButton.frame = CGRectMake(kCardPadX, replyY + replies + kRegenGap, textW, kRegenRowH);
     CGFloat regen = replies > 0 ? (kRegenGap + kRegenRowH) : 0;
     self.measuredHeight = kCardPadY * 2 + ceil(textH) + (replies > 0 ? 10 + replies : 0) + regen;
-    [self layoutExpandStrip];
-}
-
-// 折叠小条的布局：折叠态时显示「▸ 展开分析」，展开态隐藏。
-- (void)layoutExpandStrip {
-    if (!self.expandButton) return;
-    CGFloat w = self.bounds.size.width;
-    if (w < 10) w = 300;
-    CGFloat textW = w - kCardPadX * 2;
-    if (self.collapsed) {
-        self.expandButton.hidden = NO;
-        // 折叠整张卡就是一个小条，展开条占满
-        self.expandButton.frame = CGRectMake(kCardPadX, 5, textW, [self.class collapsedHeight] - 10);
-    } else {
-        self.expandButton.hidden = YES;
-    }
+    // 按钮显隐统一交给 layoutButtons，避免刚 render 完被折叠态错误隐藏/显示
+    [self layoutButtons];
 }
 
 - (void)setCollapsed:(BOOL)collapsed {
@@ -247,16 +234,46 @@ static UIFont *XMReplyFont(void) { return [UIFont systemFontOfSize:12.5]; }
     if (collapsed) {
         self.textLabel.hidden = YES;
         self.replyStack.hidden = YES;
-        self.regenButton.hidden = YES;
-        self.expandButton.hidden = NO;
         self.measuredHeight = [self.class collapsedHeight];
     } else {
-        self.expandButton.hidden = YES;
-        // 展开时由 render: 重新填充文字/建议，这里只复位可见性
         self.textLabel.hidden = NO;
         self.replyStack.hidden = NO;
     }
-    [self setNeedsLayout];
+    [self layoutButtons];
+}
+
+// 两个按钮的 显隐 + 位置 统一在这里算：
+// 折叠态 → 只显示「▸ 展开分析」小条；展开态 → 有建议回复时才显示「🔄 换一批」，
+// 位置永远贴着卡片实际内容（建议回复下方），折叠/展开/宽度变化后都不错位。
+- (void)layoutButtons {
+    if (!self.expandButton) return;
+    CGFloat w = self.bounds.size.width;
+    if (w < 10) w = 300;
+    CGFloat textW = w - kCardPadX * 2;
+    if (self.collapsed) {
+        self.expandButton.hidden = NO;
+        self.regenButton.hidden = YES;
+        // 折叠整张卡就是一个小条，展开条占满
+        self.expandButton.frame = CGRectMake(kCardPadX, 5, textW, [self.class collapsedHeight] - 10);
+    } else {
+        self.expandButton.hidden = YES;
+        // 展开态：换一批 只出现在有建议回复时，和行高的 regen 段保持一致
+        self.regenButton.hidden = self.replyStack.arrangedSubviews.count <= 0;
+        if (!self.regenButton.hidden) {
+            CGFloat textH = self.textLabel.bounds.size.height;
+            NSInteger n = self.replyStack.arrangedSubviews.count;
+            CGFloat replies = n ? (n * kReplyRowH + (n - 1) * kReplyGap) : 0;
+            CGFloat replyY = kCardPadY + ceil(textH) + 10;
+            self.regenButton.frame = CGRectMake(kCardPadX, replyY + replies + kRegenGap, textW, kRegenRowH);
+        }
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    // 宽度每次变化（滚入列表、旋转、cell 复用）都重排一次按钮位置，
+    // 修复「换一批」在折叠/展开切换后位置错乱
+    [self layoutButtons];
 }
 
 + (CGFloat)collapsedHeight {
@@ -270,9 +287,18 @@ static UIFont *XMReplyFont(void) { return [UIFont systemFontOfSize:12.5]; }
     // 只用原始 messageKey 一把，和 XMCollapseActiveForWrap / handleTap 完全同源
     [e toggleCollapsedMessageKey:self.msgKey];
     XMSwipeCardHeightCache(self.msgKey);   // 展开时立刻清缓存，行高/卡片下一帧一起重算，不空出
-    [JGPTCommon toast:@"已展开分析" in:self.superview];
+    [JGPTCommon toast:@"已展开" in:self.superview];
     // 同步重算，和 handleTap 一致，消除「缩回→让出」的两帧跳动
     XMRelayoutChatListForCell(self.superview);
+}
+
+- (void)unpinCollapseForKey:(NSString *)key {
+    // 分析开始（占位结果落缓存）前调用：如果这条消息之前被手动折叠过，
+    // 立刻解除，占位卡按展开态渲染完整高度，不用等后续流式内容到达。
+    if (!key.length) return;
+    JGPTEngine *e = [JGPTEngine shared];
+    if ([e isCollapsedMessageKey:key]) [e toggleCollapsedMessageKey:key];
+    XMSwipeCardHeightCache(key);
 }
 
 - (void)regenTapped:(UIButton *)sender {
@@ -326,8 +352,9 @@ static CGFloat XMAllocatedCardHeight(NSString *msgKey, BOOL collapsed, JGPTJudge
     }
 }
 
-// 折叠/展开时清掉该行缓存高度，让 行高 与 卡片 下一帧一起重算
-static void XMSwipeCardHeightCache(NSString *msgKey) {
+// 折叠/展开时清掉该行缓存高度，让 行高 与 卡片 下一帧一起重算。
+// JGPTEngine.m（手动分析解除折叠）也 extern 调用它。
+void XMSwipeCardHeightCache(NSString *msgKey) {
     if (!msgKey.length) return;
     @synchronized (XMHeightCache()) {
         NSArray *keys = XMHeightCache().allKeys;
@@ -580,8 +607,9 @@ static const void *kXMCollapseTapKey = &kXMCollapseTapKey;
     if (![cardV isKindOfClass:[XMInlineCardView class]]) return;
     XMInlineCardView *card = (XMInlineCardView *)cardV;
     if (!card || card.hidden) return;
-    // 只在「卡片当前是展开态」且点中卡片本身时收起。
-    // 折叠态时卡片只剩一条展开小条，展开交给 expandButton 处理，这里不拦。
+    // 只有卡片当前是展开态、且点中卡片本体时才收起。
+    // 折叠态（只剩一条展开小条）或卡片不可见时直接放行，
+    // 交给小条上的展开按钮处理，不会误触/错位。
     if (card.collapsed) return;
     CGPoint p = [g locationInView:cell];
     if (![card pointInside:[cell convertPoint:p toView:card] withEvent:nil]) return;
@@ -591,7 +619,7 @@ static const void *kXMCollapseTapKey = &kXMCollapseTapKey;
     JGPTEngine *e = [JGPTEngine shared];
     [e toggleCollapsedMessageKey:card.msgKey];
     XMSwipeCardHeightCache(card.msgKey);   // 立即清该行缓存高度，下一帧 行高/卡片 一起重算，不滞后
-    [JGPTCommon toast:@"已收起，点小条展开" in:cell];
+    [JGPTCommon toast:@"已收起" in:cell];
     // 同步重算：立刻对当前 cell 的 tableView 做 beginUpdates/endUpdates + layoutIfNeeded，
     // 让 行高 与 卡片布局 在同一帧完成，消除「让出空间→缩回」的两帧跳动。
     XMRelayoutChatListForCell(cell);
@@ -664,6 +692,11 @@ static void XMCellLayoutTrampoline(id obj, Class cls, SEL _cmd) {
                     if (!mk.length) mk = [NSString stringWithFormat:@"%@|%@", r.chatID ?: @"", r.sourceText ?: @""];
                     [card render:r width:width messageKey:mk];
                     card.messageKey = key;
+                    // 占位/首帧内容刚落上来：如果这条消息之前被手动折叠过，
+                    // 立刻解除折叠再进下面的 setCollapsed，保证「分析完立刻显示完整卡片」
+                    // 而不是一直卡在一条展开小条上；只有 placeholder（还在分析）时
+                    // 才自动展开，已完成的旧结果尊重用户手动折叠的选择。
+                    if (r.placeholder) [card unpinCollapseForKey:card.msgKey];
                 }
                 if (card.superview != cell) [cell addSubview:card];
                 card.hidden = NO;
