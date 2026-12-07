@@ -1,5 +1,59 @@
 #import <Foundation/Foundation.h>
 
+// 长期记忆类型：事实和推断严格分开，Inference 单独一类，不允许和其它类型混用
+typedef NS_ENUM(NSInteger, JGPTMemoryType) {
+    JGPTMemoryTypeProfile = 0,    // 人物基本信息（对方叫什么、住哪里、做什么工作）
+    JGPTMemoryTypePreference,     // 兴趣和偏好（喜欢什么、讨厌什么、说话习惯）
+    JGPTMemoryTypeEvent,         // 重要事件（出差、生病、考试，带明确时间点）
+    JGPTMemoryTypePromise,       // 承诺和约定（说好做什么、答应的事）
+    JGPTMemoryTypeState,         // 阶段性状态（最近在戒酒、刚分手，会随时间变化/过期）
+    JGPTMemoryTypeInference,     // 模型推断（"感觉 ta 有点冷淡"，永远不能自动升级为事实）
+};
+
+// 记忆生命周期状态：superseded/expired 的旧版本保留不删，只是不再进入"当前有效"视图
+typedef NS_ENUM(NSInteger, JGPTMemoryStatus) {
+    JGPTMemoryStatusActive = 0,
+    JGPTMemoryStatusSuperseded,   // 被更新的版本替代
+    JGPTMemoryStatusExpired,      // 阶段性状态过期（比如"在住院"后来出院了）
+    JGPTMemoryStatusDisputed,     // 新旧说法冲突，没有可靠依据判断谁对，标记为争议，不静默覆盖
+};
+
+// 一条结构化长期记忆（区别于 JGPTMemoryNote 的"整段摘要"，这是"单条事实/推断"的粒度）
+@interface JGPTMemoryItem : NSObject
+
+@property (nonatomic, copy) NSString *memoryId;         // uuid，稳定不变
+@property (nonatomic, copy) NSString *chatID;
+@property (nonatomic, assign) JGPTMemoryType type;
+@property (nonatomic, copy) NSString *content;           // 一句话，不带"我感觉"这类推断语气（推断类单独用 type=Inference）
+@property (nonatomic, strong) NSArray<NSString *> *sourceMessageIds; // 来源消息的 messageKey 列表
+@property (nonatomic, assign) NSTimeInterval occurredAt;  // 事情/状态发生的时间（可空，0 表示未知）
+@property (nonatomic, assign) NSTimeInterval createdAt;
+@property (nonatomic, assign) NSTimeInterval updatedAt;
+@property (nonatomic, assign) double confidence;         // 0~1；事实类上限 1.0，推断类上限 0.8（不能自动升到事实级别）
+@property (nonatomic, assign) JGPTMemoryStatus status;
+@property (nonatomic, copy) NSString *supersededBy;      // memoryId，status=superseded 时填，否则为空
+@property (nonatomic, assign) BOOL isModelInference;      // 冗余便捷字段，调用方一眼判断（type==Inference 时必须为 YES，其它必须 NO）
+
+- (NSDictionary *)dictionaryRepresentation;
++ (instancetype)itemWithDictionary:(NSDictionary *)dict;
+
+@end
+
+// 记忆操作指令：JGPTMemoryResolver 产出，JGPTMemoryStore.applyMemoryOps: 执行（真正落库的只有 Store）
+typedef NS_ENUM(NSInteger, JGPTMemoryOpType) {
+    JGPTMemoryOpAdd = 0,      // 新记忆
+    JGPTMemoryOpUpdate,       // 更新已有记忆的某个字段（比如 confidence 上调/下调）
+    JGPTMemoryOpSupersede,    // 用 replacement 替代 target（旧版本保留，标记 superseded，不删）
+    JGPTMemoryOpMarkDisputed, // target 说法和 replacement 冲突，没有可靠依据判断谁对，两条都标记 disputed，不静默覆盖
+};
+
+@interface JGPTMemoryOp : NSObject
+@property (nonatomic, assign) JGPTMemoryOpType op;
+@property (nonatomic, strong) JGPTMemoryItem *target;      // Add/Update 时就是这条新记忆本身；Supersede/MarkDisputed 时是被操作的那条旧记忆
+@property (nonatomic, strong) JGPTMemoryItem *replacement; // Supersede 时的新版；MarkDisputed 时是与之冲突的另一条
+@property (nonatomic, copy) NSString *reason;               // 日志用，说清楚为什么做这个操作
+@end
+
 @interface JGPTJudgeResult : NSObject
 
 @property (nonatomic, copy) NSString *chatID;

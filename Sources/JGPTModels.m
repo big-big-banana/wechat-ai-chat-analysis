@@ -1,5 +1,63 @@
 #import "JGPTModels.h"
 
+@implementation JGPTMemoryItem
+
+- (instancetype)init {
+    if (self = [super init]) {
+        _memoryId = [[NSUUID UUID] UUIDString];
+        _sourceMessageIds = @[];
+        _status = JGPTMemoryStatusActive;
+        _confidence = 1.0;
+        _createdAt = [[NSDate date] timeIntervalSince1970];
+        _updatedAt = _createdAt;
+    }
+    return self;
+}
+
+- (NSDictionary *)dictionaryRepresentation {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[@"memoryId"] = self.memoryId ?: @"";
+    d[@"chatID"] = self.chatID ?: @"";
+    d[@"type"] = @(self.type);
+    d[@"content"] = self.content ?: @"";
+    d[@"sourceMessageIds"] = self.sourceMessageIds ?: @[];
+    d[@"occurredAt"] = @(self.occurredAt);
+    d[@"createdAt"] = @(self.createdAt);
+    d[@"updatedAt"] = @(self.updatedAt);
+    d[@"confidence"] = @(self.confidence);
+    d[@"status"] = @(self.status);
+    if (self.supersededBy.length) d[@"supersededBy"] = self.supersededBy;
+    d[@"isModelInference"] = @(self.isModelInference);
+    return d;
+}
+
++ (instancetype)itemWithDictionary:(NSDictionary *)dict {
+    JGPTMemoryItem *m = [[JGPTMemoryItem alloc] init];
+    if (![dict isKindOfClass:[NSDictionary class]]) return m;
+    id (^get)(NSString *) = ^id(NSString *k) { id v = dict[k]; return v == [NSNull null] ? nil : v; };
+    m.memoryId = get(@"memoryId") ?: [[NSUUID UUID] UUIDString];
+    m.chatID = get(@"chatID");
+    m.type = (JGPTMemoryType)[get(@"type") integerValue];
+    m.content = get(@"content");
+    m.sourceMessageIds = get(@"sourceMessageIds") ?: @[];
+    m.occurredAt = [get(@"occurredAt") doubleValue];
+    m.createdAt = [get(@"createdAt") doubleValue] ?: [[NSDate date] timeIntervalSince1970];
+    m.updatedAt = [get(@"updatedAt") doubleValue] ?: m.createdAt;
+    m.confidence = [get(@"confidence") doubleValue];
+    m.status = (JGPTMemoryStatus)[get(@"status") integerValue];
+    m.supersededBy = get(@"supersededBy");
+    // 严格校验事实/推断不混淆：type==Inference 时 isModelInference 必须为 YES，反之必须为 NO；
+    // 读到不一致的旧数据时按 type 纠正，不让脏数据带病流入后续逻辑。
+    m.isModelInference = (m.type == JGPTMemoryTypeInference);
+    if (m.isModelInference && m.confidence > 0.8) m.confidence = 0.8; // 推断类置信度上限，防止被静默升级成"事实"
+    return m;
+}
+
+@end
+
+@implementation JGPTMemoryOp
+@end
+
 @implementation JGPTJudgeResult
 
 - (instancetype)init {
