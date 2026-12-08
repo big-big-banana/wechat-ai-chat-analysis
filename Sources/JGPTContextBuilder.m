@@ -23,6 +23,20 @@ static NSArray<NSDictionary *> *XMDedupeTrailingCurrentMessage(NSArray<NSDiction
     return history;
 }
 
+// 按配置过滤掉「我自己发出去的」消息（role==assistant，含自动回复）：
+// 分析"对方刚发来的这条"时，默认不该把我之前回过什么也塞进去（会干扰判断、也违背直觉）；
+// 只有自动回复/换一批那种"接着我刚才的话继续"的场景才会显式关掉这个过滤。
+static NSArray<NSDictionary *> *XMFilterOutAssistantMessagesIfNeeded(NSArray<NSDictionary *> *lines, BOOL includeOwnReplies) {
+    if (includeOwnReplies) return lines;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *m in lines) {
+        NSString *role = JGPTString(m[@"role"]);
+        if ([role isEqualToString:@"assistant"]) continue;
+        [out addObject:m];
+    }
+    return out;
+}
+
 static NSString *XMFormatHistoryLines(NSArray<NSDictionary *> *lines) {
     if (!lines.count) return @"";
     NSMutableArray *out = [NSMutableArray array];
@@ -62,22 +76,32 @@ static NSString *XMFormatHistoryLines(NSArray<NSDictionary *> *lines) {
                                  chatID:(NSString *)chatID
                               windowLines:(NSInteger)windowLines
                                tokenBudget:(NSInteger)tokenBudget {
-    return [self packageForTask:task currentMessage:currentMessage chatID:chatID windowLines:windowLines tokenBudget:tokenBudget longTermMemoryMode:JGPTLongTermMemoryModeCompact];
+    return [self packageForTask:task currentMessage:currentMessage chatID:chatID windowLines:windowLines tokenBudget:tokenBudget longTermMemoryMode:JGPTLongTermMemoryModeCompact includeOwnReplies:[JGPTConfig shared].includeOwnRepliesInContext];
 }
 
 + (JGPTContextPackage *)packageForFullAnalysis:(NSString *)currentMessage
                                           chatID:(NSString *)chatID
                                        windowLines:(NSInteger)windowLines {
-    return [self packageForTask:JGPTContextTaskJudge currentMessage:currentMessage chatID:chatID windowLines:windowLines tokenBudget:0 longTermMemoryMode:JGPTLongTermMemoryModeFull];
+    return [self packageForTask:JGPTContextTaskJudge currentMessage:currentMessage chatID:chatID windowLines:windowLines tokenBudget:0 longTermMemoryMode:JGPTLongTermMemoryModeFull includeOwnReplies:[JGPTConfig shared].includeOwnRepliesInContext];
 }
 
-// 真正组装上下文包的地方：窗口条数 / Token 预算 / 长期记忆模式 都在这里决策
 + (JGPTContextPackage *)packageForTask:(JGPTContextTaskType)task
                          currentMessage:(NSString *)currentMessage
                                  chatID:(NSString *)chatID
                               windowLines:(NSInteger)windowLines
                                tokenBudget:(NSInteger)tokenBudget
                         longTermMemoryMode:(JGPTLongTermMemoryMode)mode {
+    return [self packageForTask:task currentMessage:currentMessage chatID:chatID windowLines:windowLines tokenBudget:tokenBudget longTermMemoryMode:mode includeOwnReplies:[JGPTConfig shared].includeOwnRepliesInContext];
+}
+
+// 真正组装上下文包的地方：窗口条数 / Token 预算 / 长期记忆模式 / 是否含自己的回复 都在这里决策
++ (JGPTContextPackage *)packageForTask:(JGPTContextTaskType)task
+                         currentMessage:(NSString *)currentMessage
+                                 chatID:(NSString *)chatID
+                              windowLines:(NSInteger)windowLines
+                               tokenBudget:(NSInteger)tokenBudget
+                        longTermMemoryMode:(JGPTLongTermMemoryMode)mode
+                     includeOwnReplies:(BOOL)includeOwnReplies {
     JGPTContextPackage *pkg = [[JGPTContextPackage alloc] init];
     pkg.chatID = chatID;
     pkg.currentMessage = currentMessage;
@@ -90,6 +114,9 @@ static NSString *XMFormatHistoryLines(NSArray<NSDictionary *> *lines) {
 
     NSArray<NSDictionary *> *deduped = XMDedupeTrailingCurrentMessage(raw, currentMessage);
     pkg.currentMessageWasDeduplicated = deduped.count < raw.count;
+
+    // 按配置过滤掉"我自己发出去的"消息（默认过滤，除非显式要求保留）
+    deduped = XMFilterOutAssistantMessagesIfNeeded(deduped, includeOwnReplies);
 
     // Token 预算：只在给了预算时做二次裁剪（按最新优先，从老往新截掉超预算的部分）
     if (tokenBudget > 0 && deduped.count > 0) {

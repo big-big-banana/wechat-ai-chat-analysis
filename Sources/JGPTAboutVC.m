@@ -5,7 +5,7 @@
 // 不包含任何联系方式和收款入口。
 
 static NSString * const kAboutRepoURL = @"https://github.com/v200dd/wechat-ai-chat-analysis";
-static NSString * const kAboutVersion = @"2.9.2";
+static NSString * const kAboutVersion = @"2.9.3";
 static NSString * const kAboutFooter = @"微信 AI 会话分析\n"
                                         @"意图分析 / 建议回复 / 记忆档案 / 画图 / 视频\n"
                                         @"仅供学习与个人研究使用，请遵守微信服务条款。";

@@ -61,6 +61,7 @@ static NSString * const kUsagePrefix = @"xb.usage.";
         @"xb.quoteMode": @NO,
         @"xb.replyAll": @NO,
         @"xb.memoryEnabled": @YES,
+        @"xb.includeOwnRepliesInContext": @NO,
         @"xb.showCard": @NO,
         @"xb.uiVisible": @YES,
     };
@@ -169,6 +170,8 @@ static NSString * const kUsagePrefix = @"xb.usage.";
 - (void)setReplyAllFriends:(BOOL)v { [self.defaults setBool:v forKey:@"xb.replyAll"]; }
 - (BOOL)memoryEnabled { return [self.defaults boolForKey:@"xb.memoryEnabled"]; }
 - (void)setMemoryEnabled:(BOOL)v { [self.defaults setBool:v forKey:@"xb.memoryEnabled"]; }
+- (BOOL)includeOwnRepliesInContext { return [self.defaults boolForKey:@"xb.includeOwnRepliesInContext"]; }
+- (void)setIncludeOwnRepliesInContext:(BOOL)v { [self.defaults setBool:v forKey:@"xb.includeOwnRepliesInContext"]; }
 - (NSInteger)replyCount {
     NSInteger n = [self.defaults integerForKey:@"xb.replyCount"];
     if (n < 1 || n > 10) n = 4;

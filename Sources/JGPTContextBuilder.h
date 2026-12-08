@@ -30,6 +30,18 @@
                               windowLines:(NSInteger)windowLines
                                tokenBudget:(NSInteger)tokenBudget;
 
+// 显式控制「最近对话」窗口里要不要包含我自己发出去的（含自动回复）消息：
+// 默认跟随 JGPTConfig.includeOwnRepliesInContext（默认 NO，即不包含）；
+// 自动回复/换一批（regenerate）需要"接着我刚才说的继续"，显式传 YES 覆盖默认。
+// 完整版（含长期记忆模式 + 是否包含自己的回复，全都要显式指定时用这个）
++ (JGPTContextPackage *)packageForTask:(JGPTContextTaskType)task
+                         currentMessage:(NSString *)currentMessage
+                                 chatID:(NSString *)chatID
+                              windowLines:(NSInteger)windowLines
+                               tokenBudget:(NSInteger)tokenBudget
+                        longTermMemoryMode:(JGPTLongTermMemoryMode)mode
+                     includeOwnReplies:(BOOL)includeOwnReplies;
+
 // 完整分析任务（未来的深度复盘 / 多年关系梳理）：把全部当前有效记忆（事实 + 推断分组）带进去
 + (JGPTContextPackage *)packageForFullAnalysis:(NSString *)currentMessage
                                           chatID:(NSString *)chatID

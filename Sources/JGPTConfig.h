@@ -65,6 +65,12 @@ FOUNDATION_EXPORT NSString * const JGPTDefaultImageModel;
 @property (nonatomic, assign) BOOL quoteMode;
 @property (nonatomic, assign) BOOL replyAllFriends;
 @property (nonatomic, assign) BOOL memoryEnabled;
+// 分析别人发来的消息时，「最近对话」窗口里要不要包含我自己发出去的（含自动回复）消息。
+// 默认 NO：分析"对方刚发来的这条"时，把我自己之前回过什么也塞进去，既可能干扰判断
+// （模型拿我的回复当"对方说的话"理解），也违背直觉（"我只是想分析这一条"）。
+// 自动回复/换一批（regenerate）那种"接着我刚才说的话继续"的场景，引擎会单独强制传 YES，
+// 不受这个默认值影响。
+@property (nonatomic, assign) BOOL includeOwnRepliesInContext;
 // 聊天页是否自动浮出分析卡（已废弃：现在卡片内嵌在消息下面）
 @property (nonatomic, assign) BOOL showCard;
 // 聊天页顶部入口（导航栏下方状态行）是否显示。

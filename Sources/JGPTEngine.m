@@ -588,7 +588,15 @@ static NSString *XMChatOfWrapLocal(id wrap) {
 - (void)regenerate:(JGPTJudgeResult *)result completion:(void (^)(JGPTJudgeResult *))completion {
     if (!result) return;
     JGPTConfig *c = [JGPTConfig shared];
-    JGPTContextPackage *pkg = [JGPTContextBuilder packageForDraft:result chatID:result.chatID windowLines:MAX(c.contextLines, 6)];
+    // 换一批是"接着我刚才说的继续生成"，这里要看到我自己之前的回复，
+    // 所以显式传 includeOwnReplies:YES，覆盖默认（默认不把自己发出去的塞进分析上下文）
+    JGPTContextPackage *pkg = [JGPTContextBuilder packageForTask:JGPTContextTaskDraft
+                                                  currentMessage:result.sourceText
+                                                          chatID:result.chatID
+                                                       windowLines:MAX(c.contextLines, 6)
+                                                        tokenBudget:0
+                                                  longTermMemoryMode:JGPTLongTermMemoryModeCompact
+                                                   includeOwnReplies:YES];
     NSString *prompt = [JGPTPrompts draftPromptWithResult:result package:pkg tones:c.tones realTone:c.realTone count:c.replyCount];
     result.replies = @[];
     result.status = @"streaming";
@@ -786,6 +794,9 @@ static NSString *XMChatOfWrapLocal(id wrap) {
                     // 手动分析全部结束：再刷一遍列表，保证 行高/卡片 按最终
                     // 「展开 + 完整内容」状态重排，不会出现「分析完不显示完整卡」。
                     [JGPTInlineCard refreshVisibleChatList];
+                    // 和自动分析的 finish: 一样：手动分析也要触发长期记忆提取/落库，
+                    // 之前只有自动分析这条路会调，手动分析的对话内容从不进结构化记忆库
+                    [self extractAndStoreLongTermMemoriesForChat:chat];
                 }];
             });
         };
