@@ -99,8 +99,11 @@ static NSString * const kMemoryItemsFile = @"memory_items.json";
     [self.lock lock];
     [self.memory removeObjectForKey:wxid];
     [self.history removeObjectForKey:wxid];
+    // 结构化长期记忆跟着联系人一起清，别留半套数据（否则"删档案"后详情页还会看到旧记忆）
+    [self.memoryItems removeObjectForKey:wxid];
     [self persistMemory];
     [self persistHistory];
+    [self persistMemoryItems];
     [self.lock unlock];
 }
 
@@ -108,8 +111,10 @@ static NSString * const kMemoryItemsFile = @"memory_items.json";
     [self.lock lock];
     [self.memory removeAllObjects];
     [self.history removeAllObjects];
+    [self.memoryItems removeAllObjects];
     [self persistMemory];
     [self persistHistory];
+    [self persistMemoryItems];
     [self.lock unlock];
 }
 
