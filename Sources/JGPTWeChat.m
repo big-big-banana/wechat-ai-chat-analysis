@@ -359,7 +359,7 @@ static NSString *JGPTStr(id obj, NSString *key) {
         if (!mgr) mgr = [self service:@"WCPluginsMgr"];
         SEL sel = NSSelectorFromString(@"registerControllerWithTitle:version:controller:");
         if (!mgr || ![mgr respondsToSelector:sel]) return;
-        ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, sel, @"微信 AI 会话分析", @"2.7.6", @"JGPTMainVC");
+        ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, sel, @"微信 AI 会话分析", @"2.8.0", @"JGPTMainVC");
         registered = YES;
         JGPTLog(@"插件入口已注册");
     } @catch (NSException *e) {

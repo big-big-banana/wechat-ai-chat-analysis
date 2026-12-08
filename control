@@ -1,6 +1,6 @@
 Package: com.wechatai.analysis
 Name: 微信 AI 会话分析
-Version: 2.7.6
+Version: 2.8.0
 Architecture: iphoneos-arm64
 Description: 微信 AI 会话分析 · 意图分析 / 建议回复 / 记忆档案 / 画图 / 视频
 Maintainer: wechat-ai-analysis
