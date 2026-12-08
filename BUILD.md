@@ -34,3 +34,6 @@ sudo killall -9 WeChat
 
 - 编译开 `-Werror`，严格。
 - 改动涉及卡片高度（`JGPTInlineCard.m`）时，行高（`XMRowHeightTrampoline`）与卡片布局必须共用 `XMAllocatedCardHeight`，否则展开/收起那帧会错位。
+- **每次功能改动都要升版本号**（`control` 里 `Version:` + `Sources/JGPTAboutVC.m` 的 `kAboutVersion` + `Sources/JGPTSettingsVC.m` 的"版本 X.Y.Z"文案 + `Sources/JGPTWeChat.m` 插件注册处的版本号，四处保持一致），再 `make package`。
+  原因：手机上按版本号判断要不要重装，版本号不变（比如一直是 2.7.6）时 Sileo/dpkg 会当"已是最新"直接跳过，实际跑的还是旧二进制，表现为"重新装了但没生效"。
+  一键做法：`./bump-version.sh`（默认 patch+1，`./bump-version.sh minor` / `./bump-version.sh major` 可升大版本），改完记得重新编译打包。
