@@ -84,7 +84,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
         case XMSectionBasic: return 1;
         case XMSectionApi: return 7;
         case XMSectionMedia: return 8;
-        case XMSectionBehavior: return 10;
+        case XMSectionBehavior: return 11;  // 10 行行为开关 + 1 行图片存档
         case XMSectionMemory: return 2;
         case XMSectionUsage: return 3;
         default: return 1;
@@ -210,6 +210,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
                                      accessory:UITableViewCellAccessoryDisclosureIndicator];
         if (r == 7) return [self switchCell:@"群聊免 @" on:c.groupNoAt tag:203];
         if (r == 8) return [self switchCell:@"群聊引用回复" on:c.quoteMode tag:204];
+        if (r == 9) return [self switchCell:@"图片存档 + AI 描述" on:c.imageArchiveEnabled tag:208];
         return [self switchCell:@"分析时包含我发的消息" on:c.includeOwnRepliesInContext tag:207];
     }
     if (s == XMSectionMemory) {
@@ -224,7 +225,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
                             detail:[NSString stringWithFormat:@"今日 %@ / 累计 %@", u[@"today"], u[@"total"]]
                          accessory:UITableViewCellAccessoryNone];
     }
-    return [self cellWithTitle:@"关于" detail:@"版本 2.9.3" accessory:UITableViewCellAccessoryDisclosureIndicator];
+    return [self cellWithTitle:@"关于" detail:@"版本 2.9.7" accessory:UITableViewCellAccessoryDisclosureIndicator];
 }
 
 - (void)switchChanged:(UISwitch *)sw {
@@ -239,6 +240,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
         case 204: c.quoteMode = sw.isOn; break;
         case 206: c.autoReplyEnabled = sw.isOn; break;
         case 207: c.includeOwnRepliesInContext = sw.isOn; break;
+        case 208: c.imageArchiveEnabled = sw.isOn; break;
         default: break;
     }
     [c synchronize];

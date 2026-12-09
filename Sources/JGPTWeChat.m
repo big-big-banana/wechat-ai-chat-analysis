@@ -1,6 +1,8 @@
 #import "JGPTWeChat.h"
 #import "JGPTCommon.h"
 #import "JGPTMediaLog.h"
+#import "JGPTImageArchive.h"
+#import "JGPTConfig.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <AVFoundation/AVFoundation.h>
@@ -165,6 +167,31 @@ static NSString *JGPTStr(id obj, NSString *key) {
 - (NSString *)contentOf:(id)msgWrap { return JGPTStr(msgWrap, @"m_nsContent"); }
 - (NSString *)fromOf:(id)msgWrap { return JGPTStr(msgWrap, @"m_nsFromUsr"); }
 - (NSString *)toOf:(id)msgWrap { return JGPTStr(msgWrap, @"m_nsToUsr"); }
+// 图片消息判定：typeOf == 3（WeChat 图片类型码），或 m_dtImg / m_nsImgPath 字段有值
+- (BOOL)isImageMessage:(id)msgWrap {
+    if (!msgWrap) return NO;
+    if ([self typeOf:msgWrap] == 3) return YES;
+    id data = JGPTValue(msgWrap, @"m_dtImg");
+    if ([data isKindOfClass:[NSData class]] && [data length]) return YES;
+    NSString *path = JGPTStr(msgWrap, @"m_nsImgPath");
+    if (path.length) return YES;
+    return NO;
+}
+// 取图片描述（已存档的从 JGPTImageArchive 同步取，没存档的返回 nil）
+- (NSString *)imageDescriptionFor:(id)msgWrap {
+    if (!msgWrap) return nil;
+    NSString *key = [self messageKey:msgWrap];
+    if (!key.length) return nil;
+    return [[JGPTImageArchive shared] descriptionForMessageKey:key];
+}
+// 图片消息本地路径（WeChat 把图片存在沙盒 media 目录，路径字段常见名 m_nsMediaPath / m_nsImgPath）
+- (NSString *)imagePathFor:(id)msgWrap {
+    for (NSString *k in @[@"m_nsMediaPath", @"m_nsImgPath", @"m_nsThumbPath", @"m_nsImagePath"]) {
+        NSString *v = JGPTStr(msgWrap, k);
+        if (v.length) return v;
+    }
+    return nil;
+}
 - (unsigned int)typeOf:(id)msgWrap {
     id v = JGPTValue(msgWrap, @"m_uiMessageType");
     return [v respondsToSelector:@selector(unsignedIntValue)] ? [v unsignedIntValue] : 0;
@@ -218,6 +245,58 @@ static NSString *JGPTStr(id obj, NSString *key) {
     }
     return nil;
 }
+
+// 任意类型消息（不只是文字）的「历史日志条目」：
+// 文字消息（typeOf == 1）返回真实文本；非文字消息返回一个带类型码的占位标记，
+// 保证时间线完整不丢事件，同时不假装自己能把类型码精确翻译成"这是语音"这种没把握的标签。
+- (NSDictionary *)historyLogEntryFor:(id)msgWrap {
+    if (!msgWrap) return nil;
+    NSString *key = [self messageKey:msgWrap] ?: @"";
+    unsigned int type = [self typeOf:msgWrap];
+    NSString *content;
+    NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+    if (type == 1) {
+        content = [self contentOf:msgWrap] ?: @"";
+    } else {
+        // 非文字消息：记一个"确实发生了这条消息，但不是文字"的占位，附上类型码方便后续排查，
+        // 不假装知道具体是语音还是图片（WeChat 各版本类型码不通用，猜错比不猜更糟）
+        content = [NSString stringWithFormat:@"（非文字消息，类型码 %u）", type];
+        // 图片消息：存档 + 触发 AI 描述，描述写进 entry 的 imageDesc 字段
+        if ([self isImageMessage:msgWrap] && [JGPTConfig shared].imageArchiveEnabled) {
+            NSString *relPath = [[JGPTImageArchive shared] archiveImageFrom:msgWrap messageKey:key];
+            if (relPath.length) {
+                entry[@"imageRef"] = relPath;
+                // 异步调 AI 描述（不阻塞），描述存到 image_desc.json
+                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                    [[JGPTImageArchive shared] describeImageAt:relPath messageKey:key];
+                });
+            }
+        }
+    }
+    if (!content.length && type == 1) return nil; // 文字消息但内容为空，跳过
+    // 群聊特例：我发的群消息 from 是群号（@chatroom），isOutgoing 只看 from 会漏判，
+    // 这里额外检查 to 字段是否是我的 wxid（群消息里 to 会标记"谁发的"），
+    // 避免"我发的群消息被记成对方的话"这种上下文错乱
+    BOOL outgoing = [self isOutgoing:msgWrap];
+    if (!outgoing && [self isGroupMessage:msgWrap]) {
+        NSString *to = [self toOf:msgWrap];
+        NSString *me = [self selfWxid];
+        if (me.length && to.length && [to isEqualToString:me]) outgoing = YES;
+    }
+    NSString *role = outgoing ? @"assistant" : @"user";
+    entry[@"role"] = role;
+    entry[@"content"] = content;
+    entry[@"messageKey"] = key.length ? key : @"";
+    entry[@"isOutgoing"] = outgoing ? @1 : @0;
+    // 图片描述：已存档的从 JGPTImageArchive 同步取（之前存过就有，没存过返回 nil），
+    // 有就写进 entry，ContextBuilder 渲染时直接拼到那一行后面
+    if (entry[@"imageRef"]) {
+        NSString *desc = [[JGPTImageArchive shared] descriptionForMessageKey:key];
+        if (desc.length) entry[@"imageDesc"] = desc;
+    }
+    return entry;
+}
+
 
 #pragma mark - 最近一张图（图生图参考）
 
@@ -348,8 +427,9 @@ static NSString *JGPTStr(id obj, NSString *key) {
 }
 
 - (void)registerPluginEntry {
-    static BOOL registered = NO;
-    if (registered) return;
+    // 每次 WeChat 启动都会重新注册（带当前版本）：
+    // 如果版本没变，WCPluginsMgr 会当"无变化"跳过刷新，插件管理页还是旧版；
+    // 更新后必须重新注册，插件页才会反映新版本。
     @try {
         Class mgrClass = NSClassFromString(@"WCPluginsMgr");
         if (!mgrClass) return;
@@ -359,9 +439,8 @@ static NSString *JGPTStr(id obj, NSString *key) {
         if (!mgr) mgr = [self service:@"WCPluginsMgr"];
         SEL sel = NSSelectorFromString(@"registerControllerWithTitle:version:controller:");
         if (!mgr || ![mgr respondsToSelector:sel]) return;
-        ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, sel, @"微信 AI 会话分析", @"2.9.3", @"JGPTMainVC");
-        registered = YES;
-        JGPTLog(@"插件入口已注册");
+        ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, sel, @"微信 AI 会话分析", @"2.9.7", @"JGPTMainVC");
+        JGPTLog(@"插件入口已注册（版本 2.9.3）");
     } @catch (NSException *e) {
         JGPTLog(@"注册插件异常 %@", e);
     }
