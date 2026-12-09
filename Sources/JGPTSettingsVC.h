@@ -14,3 +14,7 @@
 
 @interface JGPTToneVC : UITableViewController
 @end
+
+// P0（第三阶段 3.0）：诊断页——显示微信方法表探测结果，支持一键复制
+@interface JGPTDiagVC : UITableViewController
+@end

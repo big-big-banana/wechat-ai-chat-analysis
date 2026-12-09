@@ -23,6 +23,44 @@ static NSString *XMTypeDesc(const char *enc) {
     }
 }
 
+// 统一的方法转储（实例/类方法共用，只改前缀标记）
+static void XMDumpMethodList(Class c, BOOL classMethods, NSMutableString *out) {
+    unsigned int count = 0;
+    Method *methods = classMethods ? class_copyMethodList(object_getClass(c), &count)
+                                   : class_copyMethodList(c, &count);
+    if (!methods) return;
+    for (unsigned int i = 0; i < count; i++) {
+        Method m = methods[i];
+        NSString *selName = NSStringFromSelector(method_getName(m));
+        if (classMethods && [selName hasPrefix:@"_"]) continue; // 类方法跳过 runtime 内部
+        char *ret = method_copyReturnType(m);
+        unsigned int nargs = method_getNumberOfArguments(m);
+        NSMutableString *argBuf = [NSMutableString string];
+        for (unsigned int a = 2; a < nargs; a++) {
+            char dst[8] = {0};
+            method_getArgumentType(m, a, dst, sizeof(dst));
+            [argBuf appendFormat:@"%@%@ ", XMTypeDesc(dst), (a + 1 < nargs) ? @"," : @""];
+        }
+        NSString *argStr = [argBuf stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        // 返回对象/整数/BOOL 的读取型方法打星，便于人工挑
+        BOOL isRead = NO;
+        if (ret) {
+            char t = ret[0];
+            if ((t == '@' || t == 'i' || t == 'I' || t == 'c' || t == 'C' || t == 'B'
+                 || t == 'q' || t == 'Q' || t == 'l' || t == 'L')
+                && ![selName hasPrefix:@"set"] && ![selName hasPrefix:@"init"]
+                && ![selName hasPrefix:@"dealloc"]) {
+                isRead = YES;
+            }
+        }
+        NSString *marker = isRead ? @"*" : (classMethods ? @"+" : @" ");
+        [out appendFormat:@"%@ %@ -> %@(%@)\n",
+         marker, selName, ret ? XMTypeDesc(ret) : @"?", argStr];
+        if (ret) free(ret);
+    }
+    free(methods);
+}
+
 @implementation JGPTProbe
 
 + (void)run {
@@ -34,34 +72,47 @@ static NSString *XMTypeDesc(const char *enc) {
     });
 }
 
+// 写盘版（微信启动 6 秒后自动跑）：内容与 +dumpText 完全一致
 + (void)dump {
+    NSString *text = [self dumpText];
+    if (text.length == 0) return;
+    // 越狱机 WeChat 非沙盒，home 是 /var/mobile；硬编码避免 NSHomeDirectory 歧义
+    NSString *dir = @"/var/mobile/Documents/WeChatAIAnalysis";
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *path = [dir stringByAppendingPathComponent:@"probe_msgmgr.txt"];
+    [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSLog(@"[方法表探测] 已写入 %@", path);
+}
+
+// P0（第三阶段 3.0）：App 内生成方法表文本（不依赖磁盘），供设置页「诊断」查看/复制。
+// 纯 objc runtime 只读（class_copyClassList / method / ivar），绝不调用被探测对象方法。
++ (NSString *)dumpText {
     NSArray *classNames = @[
-        // P0（第三阶段 3.0）：方法表探测扩展到消息/联系人/群/会话四大类，
-        // 外加全量 CMessageMgr 类方法（历史查询接口常以 + 方法或类方法暴露），
-        // 以及一批关键词命中类（命名不确定，只按关键词捞，捞到就算证据）。
+        // 消息/联系人/群/会话四大类 + 消息持久化/会话列表候选类
         @"CMessageMgr", @"CMessageWrap", @"CContactMgr",
         @"CContactWrap", @"CMessageData", @"CMsgData", @"BaseMessageData",
         @"CGroupMgr", @"CChatroomMgr", @"CGroupWrap", @"CGroupInfo",
         @"WCSqliteMsg", @"WCSqlite", @"WCSqliteDB", @"WCSqliteMgr",
         @"MMNewSessionMgr", @"MMSessionMgr", @"MMMsgMgr"
     ];
-    // 关键词兜底：方法名里带这些词的全量方法单独列一节，方便人工挑读取接口
+    // 关键词兜底：selector 里带这些词的全量方法单独列一节，不依赖类名猜中
     NSArray *kw = @[@"RecentMsg", @"RecentMessage", @"ChatMessage", @"MessageInfo",
                     @"GetMessage", @"GetMsg", @"getMsg", @"getMessage",
-                    @"History", @"MsgSvr", @"CreateTime", @"CreateTime",
+                    @"History", @"MsgSvr", @"CreateTime",
                     @"queryMsg", @"selectMsg", @"loadMsg", @"MsgByTime", @"msgByTime"];
-    NSMutableString *out = [NSMutableString string];
-    [out appendFormat:@"probe %ld (UTC)\\n", (long)[[NSDate date] timeIntervalSince1970]];
-    // 微信版本号（如果能从 NSBundle 拿到的话顺手记一行，便于事后对版本）
-    NSBundle *wx = [NSBundle bundleForClass:NSClassFromString(@"CMessageMgr") ?: [NSObject class]];
-    [out appendFormat:@"wechat_bundle=%@\\n", wx ? (wx.infoDictionary[@"CFBundleShortVersionString"] ?: @"") : @""];
 
-    // objc_copyClassList(NULL) 一次性返回全量类表（带 buffer，需 free）
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"probe %ld (UTC)\n", (long)[[NSDate date] timeIntervalSince1970]];
+    // 微信版本号（顺手记一行，便于事后对版本）
+    Class probeClass = NSClassFromString(@"CMessageMgr");
+    NSBundle *wx = probeClass ? [NSBundle bundleForClass:probeClass] : nil;
+    [out appendFormat:@"wechat_bundle=%@\n", wx ? (wx.infoDictionary[@"CFBundleShortVersionString"] ?: @"") : @""];
+
     unsigned int n = 0;
     Class *all = objc_copyClassList(&n);
-    if (!all) { [out appendString:@"objc_copyClassList failed\n"]; return; }
+    if (!all) return @"";
 
-    // 第一轮：精确匹配类名（原有行为）
+    // 第一轮：精确匹配类名
     for (unsigned int i = 0; i < n; i++) {
         const char *cname = class_getName(all[i]);
         if (!cname) continue;
@@ -71,20 +122,31 @@ static NSString *XMTypeDesc(const char *enc) {
             if ([ns isEqualToString:want]) { hit = YES; break; }
         }
         if (!hit) continue;
-        [out appendFormat:@"\\n===== %s =====\\n", cname];
-        [self dumpMethods:all[i] into:out];
-        [self dumpIvars:all[i] into:out];
-        // CMessageMgr 额外转储类方法（+ 方法），历史查询常走类方法
+        [out appendFormat:@"\n===== %s =====\n", cname];
+        XMDumpMethodList(all[i], NO, out);
+        [out appendString:@"--- ivars ---\n"];
+        unsigned int vc = 0;
+        Ivar *ivars = class_copyIvarList(all[i], &vc);
+        for (unsigned int j = 0; j < vc; j++) {
+            const char *name = ivar_getName(ivars[j]);
+            const char *enc = ivar_getTypeEncoding(ivars[j]);
+            [out appendFormat:@"  ivar %@ = %@\n",
+             name ? [NSString stringWithUTF8String:name] : @"?",
+             XMTypeDesc(enc)];
+        }
+        if (ivars) free(ivars);
+        // 消息管理器/联系人/群/会话类额外转储类方法（历史查询常走 + 方法）
         if ([ns isEqualToString:@"CMessageMgr"] || [ns isEqualToString:@"CContactMgr"]
             || [ns isEqualToString:@"CGroupMgr"] || [ns isEqualToString:@"MMNewSessionMgr"]) {
-            [out appendString:@"--- class methods ---\\n"];
-            [self dumpClassMethods:all[i] into:out];
+            [out appendString:@"--- class methods ---\n"];
+            XMDumpMethodList(all[i], YES, out);
         }
     }
     free(all);
 
-    // 第二轮：关键词兜底——全量类的方法表里凡是 selector 含关键词的，逐条列出（带类名）
-    [out appendString:@"\\n===== KEYWORD MATCHES (all classes) =====\\n"];
+    // 第二轮：关键词兜底——全量类表里 selector 含关键词的逐条列出（带类名 + 签名）
+    // 粗筛类名前缀，避免扫几万个系统类（微信私有类基本以 C/WC/MM/Base/New 开头）
+    [out appendString:@"\n===== KEYWORD MATCHES (all classes) =====\n"];
     n = 0;
     all = objc_copyClassList(&n);
     if (all) {
@@ -92,6 +154,9 @@ static NSString *XMTypeDesc(const char *enc) {
             Class c = all[i];
             const char *cname = class_getName(c);
             if (!cname) continue;
+            NSString *ns = [NSString stringWithUTF8String:cname];
+            if (![ns hasPrefix:@"C"] && ![ns hasPrefix:@"WC"] && ![ns hasPrefix:@"MM"]
+                && ![ns hasPrefix:@"Base"] && ![ns hasPrefix:@"New"]) continue;
             unsigned int mc = 0;
             Method *ml = class_copyMethodList(c, &mc);
             if (!ml) continue;
@@ -110,9 +175,8 @@ static NSString *XMTypeDesc(const char *enc) {
                     method_getArgumentType(ml[j], a, dst, sizeof(dst));
                     [argBuf appendFormat:@"%@%@ ", XMTypeDesc(dst), (a + 1 < nargs) ? @"," : @""];
                 }
-                [out appendFormat:@"KW %@.%@ -> %@(%@)\\n",
-                 [NSString stringWithUTF8String:cname], selName,
-                 ret ? XMTypeDesc(ret) : @"?",
+                [out appendFormat:@"KW %@.%@ -> %@(%@)\n",
+                 ns, selName, ret ? XMTypeDesc(ret) : @"?",
                  [argBuf stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]];
                 if (ret) free(ret);
             }
@@ -120,89 +184,7 @@ static NSString *XMTypeDesc(const char *enc) {
         }
         free(all);
     }
-
-    // 越狱机 WeChat 非沙盒，home 是 /var/mobile；硬编码避免 NSHomeDirectory 歧义
-    NSString *dir = @"/var/mobile/Documents/WeChatAIAnalysis";
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *path = [dir stringByAppendingPathComponent:@"probe_msgmgr.txt"];
-    [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSLog(@"[方法表探测] 已写入 %@（含关键词兜底）", path);
-}
-
-+ (void)dumpMethods:(Class)c into:(NSMutableString *)out {
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(c, &count);
-    for (unsigned int i = 0; i < count; i++) {
-        Method m = methods[i];
-        SEL sel = method_getName(m);
-        NSString *selName = NSStringFromSelector(sel);
-        char *ret = method_copyReturnType(m);
-        unsigned int nargs = method_getNumberOfArguments(m);   // 含 self + _cmd
-        NSMutableString *argBuf = [NSMutableString string];
-        for (unsigned int a = 2; a < nargs; a++) {   // 从第 3 个起才是真参数
-            char dst[8] = {0};
-            method_getArgumentType(m, a, dst, sizeof(dst));
-            NSString *one = XMTypeDesc(dst);
-            [argBuf appendFormat:@"%@%@ ", one, (a + 1 < nargs) ? @"," : @""];
-        }
-        NSString *argStr = [argBuf stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        BOOL isRead = NO;
-        if (ret) {
-            char t = ret[0];
-            if ((t == '@' || t == 'i' || t == 'I' || t == 'c' || t == 'C' || t == 'B'
-                 || t == 'q' || t == 'Q' || t == 'l' || t == 'L')
-                && ![selName hasPrefix:@"set"]
-                && ![selName hasPrefix:@"init"]
-                && ![selName hasPrefix:@"dealloc"]) {
-                isRead = YES;
-            }
-        }
-        NSString *marker = isRead ? @"*" : @" ";
-        [out appendFormat:@"%@ %@ -> %@(%@)\\n",
-         marker, selName,
-         ret ? XMTypeDesc(ret) : @"?",
-         argStr.length ? argStr : @""];
-        if (ret) free(ret);
-    }
-    if (methods) free(methods);
-}
-
-+ (void)dumpIvars:(Class)c into:(NSMutableString *)out {
-    unsigned int count = 0;
-    Ivar *ivars = class_copyIvarList(c, &count);
-    for (unsigned int i = 0; i < count; i++) {
-        const char *name = ivar_getName(ivars[i]);
-        const char *enc = ivar_getTypeEncoding(ivars[i]);
-        NSString *nameStr = name ? [NSString stringWithUTF8String:name] : @"?";
-        [out appendFormat:@"  ivar %@ = %@\\n", nameStr, XMTypeDesc(enc)];
-    }
-    if (ivars) free(ivars);
-}
-
-// P0：类方法（+ 方法）转储，与 dumpMethods: 对称
-+ (void)dumpClassMethods:(Class)c into:(NSMutableString *)out {
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(object_getClass(c), &count);
-    for (unsigned int i = 0; i < count; i++) {
-        Method m = methods[i];
-        SEL sel = method_getName(m);
-        NSString *selName = NSStringFromSelector(sel);
-        if ([selName hasPrefix:@"_"]) continue; // 跳过 runtime 内部
-        char *ret = method_copyReturnType(m);
-        unsigned int nargs = method_getNumberOfArguments(m);
-        NSMutableString *argBuf = [NSMutableString string];
-        for (unsigned int a = 2; a < nargs; a++) {
-            char dst[8] = {0};
-            method_getArgumentType(m, a, dst, sizeof(dst));
-            [argBuf appendFormat:@"%@%@ ", XMTypeDesc(dst), (a + 1 < nargs) ? @"," : @""];
-        }
-        [out appendFormat:@"+ %@ -> %@(%@)\\n",
-         selName,
-         ret ? XMTypeDesc(ret) : @"?",
-         [argBuf stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]];
-        if (ret) free(ret);
-    }
-    if (methods) free(methods);
+    return out;
 }
 
 @end

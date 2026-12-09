@@ -9,6 +9,7 @@
 #import "JGPTAboutVC.h"
 #import "JGPTMediaLog.h"
 #import "JGPTMediaLogVC.h"
+#import "JGPTProbe.h"
 
 typedef NS_ENUM(NSInteger, XMSection) {
     XMSectionBasic = 0,
@@ -81,7 +82,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case XMSectionBasic: return 1;
+        case XMSectionBasic: return 2;
         case XMSectionApi: return 7;
         case XMSectionMedia: return 8;
         case XMSectionBehavior: return 11;  // 10 行行为开关 + 1 行图片存档
@@ -150,7 +151,9 @@ typedef NS_ENUM(NSInteger, XMSection) {
     NSInteger s = indexPath.section, r = indexPath.row;
 
     if (s == XMSectionBasic) {
-        return [self switchCell:@"启用微信 AI 会话分析" on:c.enabled tag:100];
+        if (r == 0) return [self switchCell:@"启用微信 AI 会话分析" on:c.enabled tag:100];
+        // P0（第三阶段 3.0）：诊断入口——微信方法表探测结果，可一键复制
+        return [self cellWithTitle:@"📋 诊断（微信方法表）" detail:@"第三阶段 3.0 · 只读" accessory:UITableViewCellAccessoryDisclosureIndicator];
     }
     if (s == XMSectionApi) {
         if (r == 0) {
@@ -225,7 +228,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
                             detail:[NSString stringWithFormat:@"今日 %@ / 累计 %@", u[@"today"], u[@"total"]]
                          accessory:UITableViewCellAccessoryNone];
     }
-    return [self cellWithTitle:@"关于" detail:@"版本 2.9.7" accessory:UITableViewCellAccessoryDisclosureIndicator];
+    return [self cellWithTitle:@"关于" detail:@"版本 2.9.8" accessory:UITableViewCellAccessoryDisclosureIndicator];
 }
 
 - (void)switchChanged:(UISwitch *)sw {
@@ -251,6 +254,11 @@ typedef NS_ENUM(NSInteger, XMSection) {
     JGPTConfig *c = [JGPTConfig shared];
     NSInteger s = indexPath.section, r = indexPath.row;
 
+    if (s == XMSectionBasic && r == 1) {
+        JGPTDiagVC *d = [[JGPTDiagVC alloc] init];
+        [self.navigationController pushViewController:d animated:YES];
+        return;
+    }
     if (s == XMSectionApi) {
         if (r == 0) [self choosePreset];
         else if (r == 1) [self showEndpointActions];
@@ -584,6 +592,72 @@ typedef NS_ENUM(NSInteger, XMSection) {
     c.tones = tones;
     [c synchronize];
     [tableView reloadData];
+}
+
+@end
+
+#pragma mark - 诊断（第三阶段 3.0）
+
+// 微信方法表探测结果页：整屏只读文本 + 右上角「复制」。
+// 文本在 viewDidLoad 后台线程生成（全量类表扫描要几秒），生成完再刷新。
+@implementation JGPTDiagVC {
+    @protected
+    NSString *diag;
+}
+
+- (instancetype)init {
+    if (@available(iOS 13.0, *)) { self = [super initWithStyle:UITableViewStyleInsetGrouped]; }
+    else { self = [super initWithStyle:UITableViewStyleGrouped]; }
+    if (self) {
+        diag = @"正在生成方法表…（首次约 2~5 秒）";
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"微信方法表（诊断）";
+    UIBarButtonItem *copyBtn = [[UIBarButtonItem alloc] initWithTitle:@"复制"
+                                                                style:UIBarButtonItemStylePlain
+                                                               target:self
+                                                               action:@selector(copyAll)];
+    self.navigationItem.rightBarButtonItem = copyBtn;
+
+    // 后台生成：dumpText 是纯 runtime 只读（class_copyClassList/method/ivar），
+    // 但全量类表扫描较重，放后台避免卡聊天页
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSString *t = [JGPTProbe dumpText];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            diag = t.length ? t : @"（方法表为空：CMessageMgr 等类不可用，微信可能未启动完成）";
+            [self.tableView reloadData];
+        });
+    });
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return 1 + [diag componentsSeparatedByString:@"\n"].count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    if (indexPath.row == 0) {
+        cell.textLabel.text = @"只读探测结果。点右上角「复制」，整段发给开发者即可。";
+        cell.textLabel.textColor = [UIColor secondaryLabelColor];
+        cell.textLabel.font = [UIFont systemFontOfSize:12];
+    } else {
+        NSString *line = [[diag componentsSeparatedByString:@"\n"] objectAtIndex:(indexPath.row - 1)];
+        cell.textLabel.text = line;
+        cell.textLabel.font = [UIFont fontWithName:@"Menlo" size:9] ?: [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
+        cell.textLabel.textColor = [UIColor labelColor];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    return cell;
+}
+
+- (void)copyAll {
+    if (!diag.length) return;
+    [UIPasteboard generalPasteboard].string = diag;
+    [JGPTCommon toast:@"已复制，去聊天里粘贴" in:self.view];
 }
 
 @end
