@@ -31,6 +31,8 @@ WeChatAIAnalysis_FILES = \
 	Sources/JGPTMemoryStore.m \
 	Sources/JGPTWeChat.m \
 	Sources/JGPTEngine.m \
+	Sources/JGPTImageArchive.m \
+	Sources/JGPTMemoryAnnotator.m \
 	Sources/JGPTAssistantPanel.m \
 	Sources/JGPTChatCard.m \
 	Sources/JGPTInlineCard.m \
@@ -41,10 +43,26 @@ WeChatAIAnalysis_FILES = \
 	Sources/JGPTMediaLogVC.m \
 	Sources/JGPTMemoryVC.m \
 	Sources/JGPTEntry.m \
-	Sources/JGPTProbe.m
+	Sources/JGPTProbe.m \
+	Sources/history/JGPTHistoryExporter.m \
+	Sources/history/JGPTImporter.m \
+	Sources/history/JGPTImportVC.m \
+	Sources/history/JGPTMemoryBackfill.m \
+	Sources/history/JGPTBackfillProgressVC.m \
+	Sources/time/JGPTTimeSemantics.m \
+	Sources/search/JGPTQueryUnderstanding.m \
+	Sources/search/JGPTSearchIndex.m \
+	Sources/web/JGPTAssistantVC.m \
+	Sources/web/JGPTAssistantService.m \
+	Sources/web/JGPTWorkspaceService.m \
+	Sources/web/JGPTWorkspaceStore.m \
+	Sources/web/JGPTAssistantStore.m \
+	Sources/web/JGPTTodoStore.m \
+	Sources/web/JGPTJSBridge.m \
+	Sources/web/JGPTH5Bundle.m
 
-WeChatAIAnalysis_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore Photos AVFoundation
-WeChatAIAnalysis_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+WeChatAIAnalysis_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore Photos AVFoundation WebKit
+WeChatAIAnalysis_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -ISources -ISources/history -ISources/time -ISources/search -ISources/web -DJGPT_BUILD_MODEL_QUERY
 WeChatAIAnalysis_LDFLAGS = -undefined dynamic_lookup
 
 include $(THEOS_MAKE_PATH)/tweak.mk

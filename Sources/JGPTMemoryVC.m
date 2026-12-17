@@ -3,6 +3,11 @@
 #import "JGPTConfig.h"
 #import "JGPTCommon.h"
 #import "JGPTWeChat.h"
+#import "JGPTMemoryAnnotator.h"
+#import "JGPTEngine.h"
+#import "JGPTHistoryExporter.h"
+#import "JGPTMemoryBackfill.h"
+#import "JGPTBackfillProgressVC.h"
 
 @interface JGPTMemoryVC ()
 @property (nonatomic, strong) NSArray<JGPTMemoryNote *> *notes;
@@ -136,12 +141,11 @@
     if (editingStyle != UITableViewCellEditingStyleDelete) return;
     JGPTMemoryNote *n = self.notes[indexPath.row];
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"删除档案"
-                                                              message:[NSString stringWithFormat:@"确定删除「%@」的相处笔记？", n.displayName ?: n.wxid]
+                                                              message:[NSString stringWithFormat:@"确定删除「%@」的相处笔记？历史聊天和结构化记忆会保留。", n.displayName ?: n.wxid]
                                                        preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [a addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *_) {
-        [[JGPTMemoryStore shared] removeNoteFor:n.wxid];
-        [[JGPTConfig shared] clearSession:n.wxid];
+        if (![[JGPTMemoryStore shared] removeNoteFor:n.wxid]) [JGPTCommon toast:@"相处笔记未能删除" in:self.view];
         [self reloadNotes];
     }]];
     [self presentViewController:a animated:YES completion:nil];
@@ -204,7 +208,74 @@ static NSArray<NSNumber *> *XMTypeOrder(void) {
     [super viewDidLoad];
     self.note = [[JGPTMemoryStore shared] noteFor:self.wxid];
     self.title = self.note.displayName.length ? self.note.displayName : @"记忆档案";
+    // 第三阶段 3.1/3.2：详情页第 2 个右上按钮——「重新提取」，
+    // 按时间片回填长期记忆（复用 JGPTMemoryExtractor，不是全量重提）
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithTitle:@"重新提取" style:UIBarButtonItemStylePlain
+                                        target:self action:@selector(reextractTapped)],
+        [[UIBarButtonItem alloc] initWithTitle:@"刷新" style:UIBarButtonItemStylePlain
+                                        target:self action:@selector(reloadItems)],
+    ];
     [self reloadItems];
+}
+
+// 重新提取：对「从上次提取到现在」的时间片做记忆回填。
+// 简化实现：取该会话最新一条历史时间戳作为上界，下界取 7 天前（一个合理回填窗口），
+// 走 JGPTEngine.reextractMemoriesForChat:fromTime:toTime:。
+// 第三阶段 3.2（2.10.2）：手动「重新提取」= 全量分批回填。
+// 覆盖整个会话历史（from=0），包含 timestamp 缺失/为 0 的旧数据，从最早一条开始；
+// 不受 7 天窗口限制；断点续跑；进度水位独立（不与自动增量互覆盖）。
+- (void)reextractTapped {
+    NSArray *h = [[JGPTMemoryStore shared] historyFor:self.wxid];
+    if (!h.count) {
+        [JGPTCommon toast:@"该会话还没有历史可提取" in:self.view];
+        return;
+    }
+    JGPTConfig *c = [JGPTConfig shared];
+    if (!c.memoryEnabled) {
+        [JGPTCommon toast:@"先开启「记忆档案」开关（设置页）再重新提取" in:self.view];
+        return;
+    }
+    // 若已有未完成的全量回填（暂停/取消过），从断点续跑；否则从头
+    JGPTMemoryBackfill *bf = [JGPTMemoryBackfill shared];
+    NSInteger cursor = [bf cursorForChat:self.wxid];
+    JGPTBackfillState st = [bf stateForChat:self.wxid];
+    BOOL resuming = (st == JGPTBackfillStatePaused || st == JGPTBackfillStateCancelled) && cursor > 0 && cursor < (NSInteger)h.count;
+
+    // 白名单闸门前置提示（2.10.3）：白名单非空且本会话不在其中，点了也白点，先给明确提示
+    if (![c isMemoryExtractAllowed:self.wxid]) {
+        [JGPTCommon toast:@"该会话未加入「记忆提取白名单」，不会创建记忆（设置页可加）" in:self.view];
+        return;
+    }
+
+    // 2.10.7：进度条 + 明细（本批日期 / 本批·累计 token / 已用时 / 预计剩余 / 分类型计数）
+    [JGPTCommon toast:(resuming
+        ? [NSString stringWithFormat:@"继续全量回填（已处理 %ld/%ld）…", (long)cursor, (long)h.count]
+        : [NSString stringWithFormat:@"全量回填中（共 %ld 条）…", (long)h.count]) in:self.view];
+
+    JGPTBackfillProgressVC *pvc = [[JGPTBackfillProgressVC alloc] initWithChat:self.wxid];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:pvc];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    nav.modalTransitionStyle = UIModalTransitionStyleCoverVertical;
+    [self presentViewController:nav animated:YES completion:nil];
+
+    __weak JGPTMemoryDetailVC *weakSelf = self;
+    [[JGPTEngine shared] reextractAllForChat:self.wxid
+                                    progress:^(NSString *chat, NSDictionary *info) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong JGPTMemoryDetailVC *self = weakSelf;
+            if (!self) return;
+            [self reloadItems];
+            [pvc updateWithProgressInfo:info finished:NO cancelled:NO error:nil];
+        });
+    } completion:^(NSString *chat, NSDictionary *info, BOOL finished, BOOL cancelled, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong JGPTMemoryDetailVC *self = weakSelf;
+            if (!self) return;
+            [self reloadItems];
+            [pvc updateWithProgressInfo:info finished:finished cancelled:cancelled error:error];
+        });
+    }];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -335,6 +406,7 @@ static NSArray<NSNumber *> *XMTypeOrder(void) {
         [sub appendFormat:@" · %@", [df stringFromDate:[NSDate dateWithTimeIntervalSince1970:m.occurredAt]]];
     }
     if (m.sourceMessageIds.count) [sub appendFormat:@" · 来源 %lu 条消息", (unsigned long)m.sourceMessageIds.count];
+    if (m.annotation.length) [sub appendFormat:@" · 批注「%@」", m.annotation];
     cell.detailTextLabel.text = sub;
     cell.detailTextLabel.numberOfLines = 2;
 
@@ -364,9 +436,49 @@ static NSArray<NSNumber *> *XMTypeOrder(void) {
         NSString *joined = [m.sourceMessageIds componentsJoinedByString:@", "];
         [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"来源消息：%@", joined] style:UIAlertActionStyleDefault handler:nil]];
     }
+    [a addAction:[UIAlertAction actionWithTitle:@"添加批注" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
+        [self promptAnnotationForItem:m wxid:self.wxid];
+    }]];
     [a addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:nil]];
     a.popoverPresentationController.sourceView = self.tableView;
     [self presentViewController:a animated:YES completion:nil];
+}
+
+// 弹出文本框让用户写批注，写完后交给 JGPTMemoryAnnotator 调 AI 改进这条记忆
+- (void)promptAnnotationForItem:(JGPTMemoryItem *)item wxid:(NSString *)wxid {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"给这条记忆加批注"
+                                                                  message:item.content
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    [sheet addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"例如：其实他是老板，不是朋友";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeSentences;
+    }];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"提交" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
+        // 取用户写的批注
+        NSString *text = nil;
+        for (UITextField *tf in sheet.textFields) { text = tf.text; break; }
+        text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!text.length) { [JGPTCommon toast:@"批注不能为空" in:self.view]; return; }
+        [JGPTCommon toast:@"正在让 AI 处理你的批注…" in:self.view];
+        // 调 Annotator，AI 判断出 op 后落库 + 刷新
+        JGPTMemoryAnnotator *ann = [JGPTMemoryAnnotator new];
+        [ann annotateItem:item annotation:text chatID:wxid completion:^(JGPTMemoryOp *op, NSError *error) {
+            if (error) { [JGPTCommon toast:[NSString stringWithFormat:@"批注处理失败：%@", error.localizedDescription ?: @"未知"] in:self.view]; return; }
+            if (!op) return;
+            BOOL ok = [[JGPTMemoryStore shared] applyMemoryOps:@[op]];
+            [self reloadItems];
+            if (op.op == JGPTMemoryOpKeep) {
+                [JGPTCommon toast:@"批注已留痕，这条记忆无需修改" in:self.view];
+            } else if (ok) {
+                NSString *kind = op.op == JGPTMemoryOpUpdate ? @"已更新" : (op.op == JGPTMemoryOpSupersede ? @"已替代" : @"已标争议");
+                [JGPTCommon toast:[NSString stringWithFormat:@"记忆%@（%@）", kind, op.reason ?: @""] in:self.view];
+            } else {
+                [JGPTCommon toast:@"批注未能落库（校验失败）" in:self.view];
+            }
+        }];
+    }]];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 @end

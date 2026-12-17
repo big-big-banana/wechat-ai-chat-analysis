@@ -8,6 +8,7 @@ NSString * const JGPTDefaultImageModel = @"gpt-image-1";
 
 static NSString * const kSessionStates = @"xb.session.states";
 static NSString * const kSessionIndexes = @"xb.session.indexes";
+static NSString * const kMemoryWhitelist = @"xb.memory.whitelist";
 static NSString * const kUsagePrefix = @"xb.usage.";
 
 @interface JGPTConfig ()
@@ -47,6 +48,7 @@ static NSString * const kUsagePrefix = @"xb.usage.";
         @"xb.mediaKey": @"",
         @"xb.videoKey": @"",
         @"xb.ctx": @8,
+        @"xb.ctxBudget": @0, // P4.5：默认 0 = 不裁剪（旧行为）；用户可调大以启用 Token 预算
         @"xb.thinking": @(JGPTThinkingAuto),
         @"xb.judgeEnabled": @YES,
         @"xb.genEnabled": @YES,
@@ -61,6 +63,7 @@ static NSString * const kUsagePrefix = @"xb.usage.";
         @"xb.quoteMode": @NO,
         @"xb.replyAll": @NO,
         @"xb.memoryEnabled": @YES,
+        @"xb.imageArchiveEnabled": @NO,
         @"xb.includeOwnRepliesInContext": @NO,
         @"xb.showCard": @NO,
         @"xb.uiVisible": @YES,
@@ -121,6 +124,9 @@ static NSString * const kUsagePrefix = @"xb.usage.";
 - (void)setVideoKey:(NSString *)v { [self.defaults setObject:v ?: @"" forKey:@"xb.videoKey"]; }
 - (NSInteger)contextLines { return [self.defaults integerForKey:@"xb.ctx"]; }
 - (void)setContextLines:(NSInteger)v { [self.defaults setInteger:v forKey:@"xb.ctx"]; }
+// P4.5：统一上下文 Token 预算。旧配置无该键 → 默认 0（不裁剪）。
+- (NSInteger)contextBudget { return [self.defaults integerForKey:@"xb.ctxBudget"]; }
+- (void)setContextBudget:(NSInteger)v { [self.defaults setInteger:v forKey:@"xb.ctxBudget"]; }
 - (JGPTThinkingMode)thinkingMode { return [self.defaults integerForKey:@"xb.thinking"]; }
 - (void)setThinkingMode:(JGPTThinkingMode)v { [self.defaults setInteger:v forKey:@"xb.thinking"]; }
 
@@ -170,6 +176,8 @@ static NSString * const kUsagePrefix = @"xb.usage.";
 - (void)setReplyAllFriends:(BOOL)v { [self.defaults setBool:v forKey:@"xb.replyAll"]; }
 - (BOOL)memoryEnabled { return [self.defaults boolForKey:@"xb.memoryEnabled"]; }
 - (void)setMemoryEnabled:(BOOL)v { [self.defaults setBool:v forKey:@"xb.memoryEnabled"]; }
+- (BOOL)imageArchiveEnabled { return [self.defaults boolForKey:@"xb.imageArchiveEnabled"]; }
+- (void)setImageArchiveEnabled:(BOOL)v { [self.defaults setBool:v forKey:@"xb.imageArchiveEnabled"]; }
 - (BOOL)includeOwnRepliesInContext { return [self.defaults boolForKey:@"xb.includeOwnRepliesInContext"]; }
 - (void)setIncludeOwnRepliesInContext:(BOOL)v { [self.defaults setBool:v forKey:@"xb.includeOwnRepliesInContext"]; }
 - (NSInteger)replyCount {
@@ -221,6 +229,40 @@ static NSString * const kUsagePrefix = @"xb.usage.";
         [m removeObjectForKey:wxid];
         [self.defaults setObject:m forKey:kSessionIndexes];
     }
+    [self.defaults synchronize];
+}
+
+// 第三阶段 3.2（2.10.3）：记忆提取白名单
+- (NSSet<NSString *> *)memoryExtractWhitelist {
+    NSSet *s = [self.defaults objectForKey:kMemoryWhitelist];
+    return [s isKindOfClass:[NSSet class]] ? s : [NSSet set];
+}
+
+- (BOOL)isMemoryExtractAllowed:(NSString *)wxid {
+    if (!wxid.length) return NO;
+    NSSet *wl = [self memoryExtractWhitelist];
+    if (wl.count == 0) return YES;          // 空白名单 = 不限制
+    return [wl containsObject:wxid];
+}
+
+- (void)addMemoryExtractWhitelist:(NSString *)wxid {
+    if (!wxid.length) return;
+    NSMutableSet *wl = [[self memoryExtractWhitelist] mutableCopy];
+    [wl addObject:wxid];
+    [self.defaults setObject:wl forKey:kMemoryWhitelist];
+    [self.defaults synchronize];
+}
+
+- (void)removeMemoryExtractWhitelist:(NSString *)wxid {
+    if (!wxid.length) return;
+    NSMutableSet *wl = [[self memoryExtractWhitelist] mutableCopy];
+    [wl removeObject:wxid];
+    [self.defaults setObject:wl forKey:kMemoryWhitelist];
+    [self.defaults synchronize];
+}
+
+- (void)clearMemoryExtractWhitelist {
+    [self.defaults removeObjectForKey:kMemoryWhitelist];
     [self.defaults synchronize];
 }
 

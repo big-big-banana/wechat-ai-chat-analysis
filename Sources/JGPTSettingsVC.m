@@ -10,6 +10,9 @@
 #import "JGPTMediaLog.h"
 #import "JGPTMediaLogVC.h"
 #import "JGPTProbe.h"
+#import "JGPTImportVC.h"
+#import "JGPTHistoryExporter.h"
+#import "JGPTAssistantVC.h"
 
 typedef NS_ENUM(NSInteger, XMSection) {
     XMSectionBasic = 0,
@@ -17,6 +20,8 @@ typedef NS_ENUM(NSInteger, XMSection) {
     XMSectionMedia,
     XMSectionBehavior,
     XMSectionMemory,
+    XMSectionHistory,
+    XMSectionAssistant,
     XMSectionUsage,
     XMSectionAbout,
     XMSectionCount,
@@ -86,7 +91,9 @@ typedef NS_ENUM(NSInteger, XMSection) {
         case XMSectionApi: return 7;
         case XMSectionMedia: return 8;
         case XMSectionBehavior: return 11;  // 10 行行为开关 + 1 行图片存档
-        case XMSectionMemory: return 2;
+        case XMSectionMemory: return 3;
+        case XMSectionHistory: return 2;
+        case XMSectionAssistant: return 1;
         case XMSectionUsage: return 3;
         default: return 1;
     }
@@ -99,6 +106,8 @@ typedef NS_ENUM(NSInteger, XMSection) {
         case XMSectionMedia: return @"画图 / 视频";
         case XMSectionBehavior: return @"回复行为";
         case XMSectionMemory: return @"记忆档案";
+        case XMSectionHistory: return @"历史导入";
+        case XMSectionAssistant: return @"AI 助手";
         case XMSectionUsage: return @"用量统计";
         default: return @"关于";
     }
@@ -213,12 +222,26 @@ typedef NS_ENUM(NSInteger, XMSection) {
                                      accessory:UITableViewCellAccessoryDisclosureIndicator];
         if (r == 7) return [self switchCell:@"群聊免 @" on:c.groupNoAt tag:203];
         if (r == 8) return [self switchCell:@"群聊引用回复" on:c.quoteMode tag:204];
-        if (r == 9) return [self switchCell:@"图片存档 + AI 描述" on:c.imageArchiveEnabled tag:208];
+        if (r == 9) return [self switchCell:@"图片仅本地存档" on:c.imageArchiveEnabled tag:208];
         return [self switchCell:@"分析时包含我发的消息" on:c.includeOwnRepliesInContext tag:207];
     }
     if (s == XMSectionMemory) {
         if (r == 0) return [self cellWithTitle:@"查看记忆档案" detail:[NSString stringWithFormat:@"%lu 位", (unsigned long)[[JGPTMemoryVC allCount] unsignedIntegerValue]] accessory:UITableViewCellAccessoryDisclosureIndicator];
+        if (r == 1) {
+            NSSet *wl = [JGPTConfig shared].memoryExtractWhitelist;
+            NSString *detail = wl.count
+                ? [NSString stringWithFormat:@"已授权 %lu 个会话", (unsigned long)wl.count]
+                : @"未设限（对所有会话生效）";
+            return [self cellWithTitle:@"记忆提取白名单" detail:detail accessory:UITableViewCellAccessoryDisclosureIndicator];
+        }
         return [self cellWithTitle:@"清除全部记忆" detail:@"" accessory:UITableViewCellAccessoryNone];
+    }
+    if (s == XMSectionHistory) {
+        if (r == 0) return [self cellWithTitle:@"导入本地文件（JSON）" detail:@"从外部工具 / 其它机器导出的聊天记录" accessory:UITableViewCellAccessoryDisclosureIndicator];
+        return [self cellWithTitle:@"拉取本机微信历史" detail:@"按会话双游标翻页，只导你指定的会话" accessory:UITableViewCellAccessoryDisclosureIndicator];
+    }
+    if (s == XMSectionAssistant) {
+        return [self cellWithTitle:@"🤖 AI 助手（H5）" detail:@"最小集成页 · WKWebView + JSBridge（diag）" accessory:UITableViewCellAccessoryDisclosureIndicator];
     }
     if (s == XMSectionUsage) {
         NSArray *lanes = @[@"chat", @"image", @"video"];
@@ -228,7 +251,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
                             detail:[NSString stringWithFormat:@"今日 %@ / 累计 %@", u[@"today"], u[@"total"]]
                          accessory:UITableViewCellAccessoryNone];
     }
-    return [self cellWithTitle:@"关于" detail:@"版本 2.9.8" accessory:UITableViewCellAccessoryDisclosureIndicator];
+    return [self cellWithTitle:@"关于" detail:@"版本 2.14.0" accessory:UITableViewCellAccessoryDisclosureIndicator];
 }
 
 - (void)switchChanged:(UISwitch *)sw {
@@ -307,7 +330,19 @@ typedef NS_ENUM(NSInteger, XMSection) {
         }
     } else if (s == XMSectionMemory) {
         if (r == 0) [self.navigationController pushViewController:[[JGPTMemoryListVC alloc] init] animated:YES];
+        else if (r == 1) [self.navigationController pushViewController:[[JGPTWhitelistVC alloc] init] animated:YES];
         else [self confirmClearMemory];
+    } else if (s == XMSectionHistory) {
+        if (r == 0) {
+            // 导入本地文件：全量页（不锁会话，talker 字段自动分流）
+            [self.navigationController pushViewController:[[JGPTImportListVC alloc] initWithAll:YES] animated:YES];
+        } else {
+            // 拉本机微信历史：先选会话，再走 JGPTHistoryExporter
+            [self chooseHistoryChat];
+        }
+    } else if (s == XMSectionAssistant) {
+        // H5.2-B：AI 助手（H5 最小集成页）——WKWebView + 受控 JSBridge（diag 白名单）
+        [self.navigationController pushViewController:[[JGPTAssistantVC alloc] init] animated:YES];
     } else if (s == XMSectionBehavior) {
         if (r == 4) {
             [self.navigationController pushViewController:[[JGPTToneVC alloc] init] animated:YES];
@@ -344,6 +379,67 @@ typedef NS_ENUM(NSInteger, XMSection) {
     a.popoverPresentationController.sourceView = self.view;
     a.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, 120, 1, 1);
     [self presentViewController:a animated:YES completion:nil];
+}
+
+// 第三阶段 3.1：拉本机微信历史——先让用户指定会话（不做启动即全扫），
+// 再走 JGPTHistoryExporter 双游标分页。会话号手输 wxid / 群号，
+// 或从记忆档案里挑一个已有联系人。
+- (void)chooseHistoryChat {
+    NSArray<JGPTMemoryNote *> *notes = [[JGPTMemoryStore shared] allNotes];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"拉取哪个会话的微信历史"
+                                                              message:@"只导你指定的会话（双游标翻页，200 条/批）。可手输 wxid / 群号，或选一个已有联系人。"
+                                                       preferredStyle:UIAlertControllerStyleActionSheet];
+    for (JGPTMemoryNote *n in notes) {
+        NSString *label = n.displayName.length ? n.displayName : n.wxid;
+        [a addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *_) {
+            [self runHistoryExportFor:n.wxid];
+        }]];
+    }
+    [a addAction:[UIAlertAction actionWithTitle:@"手输 wxid / 群号" style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *_) {
+        [JGPTCommon input:@"要拉取的会话（wxid 或 @chatroom 群号）" value:@"" in:self done:^(NSString *t) {
+            NSString *wxid = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (!wxid.length) { [JGPTCommon toast:@"会话号不能为空" in:self.view]; return; }
+            [self runHistoryExportFor:wxid];
+        }];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    a.popoverPresentationController.sourceView = self.view;
+    a.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, 120, 1, 1);
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+// 真跑导出：全量（fromTime=0）拉，后台串行 + 限流，每批落库。
+- (void)runHistoryExportFor:(NSString *)wxid {
+    if (!wxid.length) return;
+    JGPTWeChat *wx = [JGPTWeChat shared];
+    NSString *name = [wx displayNameFor:wxid];
+    [JGPTCommon toast:[NSString stringWithFormat:@"开始拉「%@」的微信历史…（后台运行，可切走）",
+                       name.length ? name : wxid] in:self.view];
+    // toast 不依赖「设置页还活着」：用 topViewController 兜底，
+    // 即使用户在拉取途中切走了设置页，完成提示也能弹出来。
+    [JGPTHistoryExporter exportChat:wxid fromTime:0 toTime:0 progress:^(NSString *chat, NSArray<NSDictionary *> *entries, NSInteger fetched, NSInteger inserted) {
+        // 三个数分开显示：本批新增(inserted) / 本批取回(fetched) / 累计总数(storedCountFor)。
+        // 不能用 storedCountFor 当“本批新增”（那是累计总数，会误导）。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIView *host = [JGPTCommon topViewController].view;
+            [JGPTCommon toast:[NSString stringWithFormat:@"本批 +%ld / 取回 %ld · 累计 %ld",
+                               (long)inserted, (long)fetched,
+                               (long)[JGPTHistoryExporter storedCountFor:chat]] in:host];
+        });
+    } completion:^(NSString *chat, NSInteger inserted, NSInteger skipped, NSInteger totalFetched, BOOL finished, BOOL cancelled) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIView *host = [JGPTCommon topViewController].view;
+            if (finished) {
+                [JGPTCommon toast:[NSString stringWithFormat:@"拉取完成：新入库 %ld / 共 %ld（去重 %ld）",
+                                   (long)inserted, (long)totalFetched, (long)skipped] in:host];
+            } else {
+                [JGPTCommon toast:[NSString stringWithFormat:@"已拉 %ld 条（到安全上限，可再点一次续传）",
+                                   (long)totalFetched] in:host];
+            }
+        });
+    }];
 }
 
 - (void)chooseAutoReplyIndex {
@@ -546,11 +642,11 @@ typedef NS_ENUM(NSInteger, XMSection) {
 }
 
 - (void)confirmClearMemory {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"清除全部记忆" message:@"所有联系人的档案都会删除，不可恢复。" preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"清除全部记忆" message:@"所有联系人的相处笔记、插件保存的聊天历史和结构化记忆都会删除，不可恢复。" preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [a addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *_) {
-        [[JGPTMemoryVC store] removeAll];
-        [JGPTCommon toast:@"已清除" in:self.view];
+        BOOL saved = [[JGPTMemoryVC store] removeAll];
+        [JGPTCommon toast:(saved ? @"已清除" : @"部分数据未能清除，请重启微信后检查") in:self.view];
         [self.tableView reloadData];
     }]];
     [self presentViewController:a animated:YES completion:nil];
@@ -627,8 +723,16 @@ typedef NS_ENUM(NSInteger, XMSection) {
     // 但全量类表扫描较重，放后台避免卡聊天页
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSString *t = [JGPTProbe dumpText];
+        // 第三阶段 3.1：方法表后面拼一段「历史导出诊断」（各会话历史条数 +
+        // export_run.json 运行记录 + 关键 selector 是否存在），一并复制发回，
+        // 方便坐实游标语义 / selector 是否在线
+        NSString *xdiag = [JGPTHistoryExporter diagText];
+        NSString *base = t.length
+            ? t
+            : @"（方法表为空：CMessageMgr 等类不可用，微信可能未启动完成）";
+        NSString *combined = [base stringByAppendingFormat:@"\n\n%@", xdiag ?: @""];
         dispatch_async(dispatch_get_main_queue(), ^{
-            diag = t.length ? t : @"（方法表为空：CMessageMgr 等类不可用，微信可能未启动完成）";
+            diag = combined;
             [self.tableView reloadData];
         });
     });
@@ -658,6 +762,94 @@ typedef NS_ENUM(NSInteger, XMSection) {
     if (!diag.length) return;
     [UIPasteboard generalPasteboard].string = diag;
     [JGPTCommon toast:@"已复制，去聊天里粘贴" in:self.view];
+}
+
+@end
+
+#pragma mark - 记忆提取白名单（第三阶段 3.2 / 2.10.3）
+
+// 白名单管理页：列出已有记忆档案的联系人 + 可手动加 wxid；勾选 = 授权该会话提取记忆。
+// 白名单为空 = 不限制（对所有会话生效）；一旦加了任意一个，就只对这些会话提取。
+@implementation JGPTWhitelistVC
+
+- (instancetype)init {
+    if (@available(iOS 13.0, *)) return [super initWithStyle:UITableViewStyleInsetGrouped];
+    return [super initWithStyle:UITableViewStyleGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"记忆提取白名单";
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"加 wxid"
+                                                                               style:UIBarButtonItemStylePlain
+                                                                              target:self
+                                                                              action:@selector(addWxidTapped)];
+}
+
+// 数据源 = 已有记忆档案（notes）+ 已在白名单里但还没建档的（按 wxid 兜底显示）
+- (NSArray<JGPTMemoryNote *> *)rows {
+    JGPTConfig *c = [JGPTConfig shared];
+    NSMutableArray<JGPTMemoryNote *> *out = [[JGPTMemoryStore shared] allNotes].mutableCopy ?: [NSMutableArray array];
+    NSMutableSet<NSString *> *have = [NSMutableSet set];
+    for (JGPTMemoryNote *n in out) [have addObject:n.wxid];
+    // 白名单里但没建档的，补占位行
+    for (NSString *wxid in c.memoryExtractWhitelist) {
+        if (![have containsObject:wxid]) {
+            JGPTMemoryNote *ph = [JGPTMemoryNote new];
+            ph.wxid = wxid;
+            ph.displayName = @"";
+            [out addObject:ph];
+        }
+    }
+    return out;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return [self rows].count;
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    JGPTConfig *c = [JGPTConfig shared];
+    return c.memoryExtractWhitelist.count
+        ? [NSString stringWithFormat:@"已授权 %lu 个会话。空白名单 = 对所有会话提取；加白名单后只提取勾选的会话。",
+           (unsigned long)c.memoryExtractWhitelist.count]
+        : @"当前未设白名单：对所有会话都能提取记忆。点下方任意联系人勾选可加入白名单（加入后即只限白名单）。";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    JGPTMemoryNote *n = [self rows][indexPath.row];
+    JGPTConfig *c = [JGPTConfig shared];
+    BOOL on = [c.memoryExtractWhitelist containsObject:n.wxid];
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+    cell.textLabel.text = n.displayName.length ? n.displayName : n.wxid;
+    cell.detailTextLabel.text = n.wxid;
+    cell.accessoryType = on ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    JGPTMemoryNote *n = [self rows][indexPath.row];
+    JGPTConfig *c = [JGPTConfig shared];
+    if ([c.memoryExtractWhitelist containsObject:n.wxid]) [c removeMemoryExtractWhitelist:n.wxid];
+    else [c addMemoryExtractWhitelist:n.wxid];
+    [JGPTCommon toast:(c.memoryExtractWhitelist.count
+                       ? [NSString stringWithFormat:@"已授权 %lu 个会话", (unsigned long)c.memoryExtractWhitelist.count]
+                       : @"已清空白名单（对所有会话生效）") in:self.view];
+    [self.tableView reloadData];
+}
+
+- (void)addWxidTapped {
+    JGPTConfig *c = [JGPTConfig shared];
+    [JGPTCommon input:@"加入白名单的会话 wxid（或 @chatroom 群号）" value:@"" in:self
+                done:^(NSString *t) {
+        NSString *wxid = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!wxid.length) { [JGPTCommon toast:@"wxid 不能为空" in:self.view]; return; }
+        [c addMemoryExtractWhitelist:wxid];
+        [JGPTCommon toast:[NSString stringWithFormat:@"已加入，白名单现 %lu 个",
+                            (unsigned long)c.memoryExtractWhitelist.count] in:self.view];
+        [self.tableView reloadData];
+    }];
 }
 
 @end

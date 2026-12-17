@@ -3,6 +3,19 @@
 #import "JGPTCommon.h"
 #import "JGPTMediaLog.h"
 
+// 工作台确认的是指定服务地址：禁止重定向携带聊天资料。
+@interface JGPTWorkspaceNoRedirect : NSObject <NSURLSessionTaskDelegate>
+@end
+@implementation JGPTWorkspaceNoRedirect
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(nil);
+}
+@end
+
+@interface JGPTClient ()
+- (NSURLSession *)workspaceSession;
+@end
+
 @implementation JGPTClient
 
 + (instancetype)shared {
@@ -81,35 +94,37 @@
 
 // 多 Key 轮换用：从第 idx 把 key 开始试，401/403 时自动换下一把。
 static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
-                          NSInteger *idxPtr,
+                          NSUInteger idx,
                           NSString *url,
                           NSData *body,
                           NSString *lane,
                           JGPTClient *client,
                           JGPTCompletion completion) {
-    if (*idxPtr >= (NSInteger)keys.count) {
+    if (idx >= keys.count) {
         if (completion) completion(nil, nil,
             [NSError errorWithDomain:@"微信 AI 会话分析" code:-1
                     userInfo:@{NSLocalizedDescriptionKey:@"没有可用 Key"}]);
         return;
     }
-    NSString *key = keys[*idxPtr];
+    NSString *key = keys[idx];
     NSMutableURLRequest *req = [client requestFor:url key:key];
     req.HTTPBody = body;
     JGPTConfig *c = [JGPTConfig shared];
-    [[[client session] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+    BOOL workspace = [lane isEqualToString:@"assistant_workspace"];
+    NSURLSession *session = workspace ? [client workspaceSession] : [client session];
+    [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         NSString *raw = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-        NSDictionary *json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        if (!json && raw.length) json = [JGPTClient parseJSONLoose:raw];
+        id decoded = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSDictionary *json = [decoded isKindOfClass:NSDictionary.class] ? decoded : [JGPTClient parseJSONLoose:raw];
         NSInteger code = [(NSHTTPURLResponse *)resp statusCode];
-        if (!err && code >= 400) {
-            NSString *msg = json[@"error"][@"message"] ?: [NSString stringWithFormat:@"HTTP %ld", (long)code];
+        if (!err && code >= (workspace ? 300 : 400)) {
+            NSDictionary *errorBody = [json[@"error"] isKindOfClass:NSDictionary.class] ? json[@"error"] : nil;
+            NSString *msg = [errorBody[@"message"] isKindOfClass:NSString.class] ? errorBody[@"message"] : [NSString stringWithFormat:@"HTTP %ld", (long)code];
             if (code == 401 || code == 403) {
-                if (*idxPtr + 1 < (NSInteger)keys.count) {
+                if (idx + 1 < keys.count) {
                     // 换下一把 key 再试
-                    *idxPtr += 1;
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        XMPostKeyPool(keys, idxPtr, url, body, lane, client, completion);
+                        XMPostKeyPool(keys, idx + 1, url, body, lane, client, completion);
                     });
                     return;
                 }
@@ -119,8 +134,9 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
             }
             err = [NSError errorWithDomain:@"微信 AI 会话分析" code:code userInfo:@{NSLocalizedDescriptionKey: msg}];
         }
-        if (json[@"usage"][@"total_tokens"])
-            [c addUsage:[json[@"usage"][@"total_tokens"] integerValue] lane:lane ?: @"chat"];
+        NSDictionary *usage = [json[@"usage"] isKindOfClass:NSDictionary.class] ? json[@"usage"] : nil;
+        if ([usage[@"total_tokens"] respondsToSelector:@selector(integerValue)])
+            [c addUsage:[usage[@"total_tokens"] integerValue] lane:lane ?: @"chat"];
         if (completion) completion(json, raw, err);
     }] resume];
 }
@@ -138,8 +154,7 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
                     userInfo:@{NSLocalizedDescriptionKey:@"接口地址为空"}]);
         return;
     }
-    __block NSInteger idx = 0;
-    XMPostKeyPool(keys, &idx, url, body, lane ?: @"chat", self, completion);
+    XMPostKeyPool(keys, 0, url, body, lane ?: @"chat", self, completion);
 }
 
 - (NSURLSession *)session {
@@ -150,6 +165,19 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
         cfg.timeoutIntervalForRequest = 120;
         cfg.timeoutIntervalForResource = 600;
         session = [NSURLSession sessionWithConfiguration:cfg];
+    });
+    return session;
+}
+
+- (NSURLSession *)workspaceSession {
+    static NSURLSession *session;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+        cfg.timeoutIntervalForRequest = 110;
+        cfg.timeoutIntervalForResource = 115;
+        cfg.HTTPShouldSetCookies = NO;
+        session = [NSURLSession sessionWithConfiguration:cfg delegate:[JGPTWorkspaceNoRedirect new] delegateQueue:nil];
     });
     return session;
 }
@@ -526,8 +554,10 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
     if (![json isKindOfClass:[NSDictionary class]]) return nil;
     id choices = json[@"choices"];
     if ([choices isKindOfClass:[NSArray class]] && [choices count]) {
-        id first = [choices firstObject];
-        id content = first[@"message"][@"content"];
+        NSDictionary *first = [[choices firstObject] isKindOfClass:NSDictionary.class] ? [choices firstObject] : nil;
+        NSDictionary *message = [first[@"message"] isKindOfClass:NSDictionary.class] ? first[@"message"] : nil;
+        NSDictionary *delta = [first[@"delta"] isKindOfClass:NSDictionary.class] ? first[@"delta"] : nil;
+        id content = message[@"content"];
         if ([content isKindOfClass:[NSString class]]) return content;
         if ([content isKindOfClass:[NSArray class]]) {
             NSMutableString *s = [NSMutableString string];
@@ -540,9 +570,9 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
         id text = first[@"text"];
         if ([text isKindOfClass:[NSString class]]) return text;
         // 有些推理模型把正文全放在 reasoning_content，content 是空的。
-        id reasoning = first[@"message"][@"reasoning_content"];
+        id reasoning = message[@"reasoning_content"];
         if (![reasoning isKindOfClass:[NSString class]])
-            reasoning = first[@"delta"][@"reasoning_content"];
+            reasoning = delta[@"reasoning_content"];
         if ([reasoning isKindOfClass:[NSString class]] && [reasoning length]) return reasoning;
     }
     id output = json[@"output"];

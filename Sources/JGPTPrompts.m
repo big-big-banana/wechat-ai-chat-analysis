@@ -1,6 +1,50 @@
 #import "JGPTPrompts.h"
 #import "JGPTModels.h"
 #import "JGPTContextPackage.h"
+#import "JGPTSearchIndex.h"        // JGPTSearchResult
+#import "JGPTQueryUnderstanding.h" // JGPTQueryUnderstanding
+
+// P4.5：把检索结果 + 查询理解里的「结构化语义提示」渲染成一段 Prompt 文本。
+//   - searchedResults：逐条渲染（原文/记忆内容 + 来源 messageKey + 时间 + 置信度 + 来源是否验证 + 歧义说明）。
+//   - queryUnderstanding 的 references/constraints/ambiguity：按【语义】提示（指代未消解 / 排除限定 / 歧义），
+//     不当成检索关键词，也不伪造消解结果；只在有值时出现。
+//   - 若检索结果与长期记忆/历史重复，Builder 已去重，这里不再二次去重（避免与已去重的包矛盾）。
+//   - 返回空串表示本包没有这类内容（旧调用方/无检索时不受影响）。
+static NSString *XMRenderSearchAndHints(JGPTContextPackage *pkg) {
+    NSMutableString *out = [NSMutableString string];
+    // 1) 检索结果（相关历史 / 相关记忆）
+    if (pkg.searchedResults.count) {
+        [out appendString:@"【相关历史（检索）】\n"];
+        for (JGPTSearchResult *r in pkg.searchedResults) {
+            if (!r) continue;
+            NSString *label = [r.kind isEqualToString:@"memory"] ? @"记忆" : @"历史消息";
+            NSString *src = r.sourceIds.count ? [r.sourceIds componentsJoinedByString:@","] : @"(无来源)";
+            NSString *time = (r.time && r.time.anchor > 0) ? r.time.displayString : @"时间未知";
+            NSMutableString *line = [NSMutableString stringWithFormat:@"· [%@] %@", label, (r.content ?: @"")];
+            [line appendFormat:@"  （来源:%@｜时间:%@｜置信度:%.2f｜原文已验证:%@）",
+             src.length ? src : @"无", time, r.confidence, (r.sourceVerified ? @"是" : @"否")];
+            if (r.disambiguation.length) [line appendFormat:@"｜歧义:%@", r.disambiguation];
+            [out appendString:[line stringByAppendingString:@"\n"]];
+        }
+        [out appendString:@"\n"];
+        [out appendString:@"以上是检索到的「相关历史/记忆」，作为判断的补充语境；原文已验证=是 的可当事实用，"
+                           @"为否或有歧义标注的，谨慎采信、不要当确定事实；不要复述这些原文。\n"];
+    }
+    // 2) 查询理解里的语义提示（references/constraints/ambiguity，按语义，不当关键词）
+    JGPTQueryUnderstanding *u = pkg.queryUnderstanding;
+    if (u) {
+        NSMutableArray *hints = [NSMutableArray array];
+        if (u.references.count)  [hints addObject:[NSString stringWithFormat:@"指代未消解（%@）：需结合上下文判断指谁", [u.references componentsJoinedByString:@","]]];
+        if (u.constraints.count) [hints addObject:[NSString stringWithFormat:@"用户带限定/排除（%@）：判断时注意排除被否定的对象", [u.constraints componentsJoinedByString:@","]]];
+        if (u.ambiguity.count)   [hints addObject:[NSString stringWithFormat:@"存在歧义（%@）：不要自行消除歧义、不要脑补", [u.ambiguity componentsJoinedByString:@","]]];
+        if (hints.count) {
+            [out appendString:@"【理解提示】\n"];
+            for (NSString *h in hints) [out appendFormat:@"· %@\n", h];
+            [out appendString:@"\n"];
+        }
+    }
+    return [out copy];
+}
 
 // 老签名保留做转发（目前没有外部调用者，纯粹为了将来若有其它模块直接拼 Prompt
 // 时不会瞬间全挂；统一推荐走 WithPackage 版本）
@@ -81,6 +125,9 @@ static JGPTContextPackage *XMPkgFromLegacy(NSString *chatID, NSString *current, 
         for (JGPTMemoryItem *m in pkg.longTermInferences) [p appendFormat:@"· %@\n", m.content];
         [p appendString:@"\n"];
     }
+    // P4.5：检索到的相关历史/记忆 + 查询理解的语义提示（有则注入，无则不加，旧包不受影响）
+    NSString *searchBlock = XMRenderSearchAndHints(pkg);
+    if (searchBlock.length) [p appendString:searchBlock];
     // currentMessage 是「对方刚发来的那一条」，历史里已经确认不含它（Builder 做过去重），
     // 这里直接放，不用再判断一次「它是不是已经在 history 里了」
     [p appendFormat:@"【对方刚发来】%@\n", pkg.currentMessage ?: @""];
@@ -163,6 +210,9 @@ static JGPTContextPackage *XMPkgFromLegacy(NSString *chatID, NSString *current, 
         [p appendString:@"对 ta 的一些推测（不确定，写回复时别太当真）：\n"];
         for (JGPTMemoryItem *m in pkg.longTermInferences) [p appendFormat:@"· %@\n", m.content];
     }
+    // P4.5：检索到的相关历史/记忆 + 查询理解语义提示（有则注入，无则不加）
+    NSString *draftSearchBlock = XMRenderSearchAndHints(pkg);
+    if (draftSearchBlock.length) [p appendString:draftSearchBlock];
     if (result.sourceText.length) [p appendFormat:@"要回的消息：「%@」\n", result.sourceText];
     // 明确「背景材料 vs 要回的话」的边界，防止模型把整段历史/读心结论
     // 当成回复内容本身吐出来（重复上下文、忽视「要回的消息」这一条）

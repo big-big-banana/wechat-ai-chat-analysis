@@ -199,9 +199,23 @@ static NSString *JGPTStr(id obj, NSString *key) {
 
 - (BOOL)isGroupMessage:(id)msgWrap {
     if (!msgWrap) return NO;
-    if ([msgWrap respondsToSelector:NSSelectorFromString(@"IsChatRoomMessage")])
-        return ((BOOL (*)(id, SEL))objc_msgSend)(msgWrap, NSSelectorFromString(@"IsChatRoomMessage"));
-    return [[self fromOf:msgWrap] hasSuffix:@"@chatroom"];
+    if ([[self fromOf:msgWrap] hasSuffix:@"@chatroom"] || [[self toOf:msgWrap] hasSuffix:@"@chatroom"]) return YES;
+    SEL selector = NSSelectorFromString(@"IsChatRoomMessage");
+    return [msgWrap respondsToSelector:selector] && ((BOOL (*)(id, SEL))objc_msgSend)(msgWrap, selector);
+}
+
+- (NSTimeInterval)timestampForMessage:(id)msgWrap {
+    double timestamp = JGPTDouble(JGPTValue(msgWrap, @"m_uiCreateTime"));
+    return isfinite(timestamp) && timestamp > 0 ? timestamp : 0;
+}
+
+- (NSString *)canonicalChatIDForMessage:(id)msgWrap session:(NSString *)session {
+    NSString *from = [self fromOf:msgWrap], *to = [self toOf:msgWrap];
+    if ([from hasSuffix:@"@chatroom"]) return from;
+    if ([to hasSuffix:@"@chatroom"]) return to;
+    if ([session hasSuffix:@"@chatroom"]) return session;
+    if ([self isGroupMessage:msgWrap]) return nil;
+    return [self isOutgoing:msgWrap] ? to : from;
 }
 
 - (BOOL)isOutgoing:(id)msgWrap {
@@ -261,33 +275,18 @@ static NSString *JGPTStr(id obj, NSString *key) {
         // 非文字消息：记一个"确实发生了这条消息，但不是文字"的占位，附上类型码方便后续排查，
         // 不假装知道具体是语音还是图片（WeChat 各版本类型码不通用，猜错比不猜更糟）
         content = [NSString stringWithFormat:@"（非文字消息，类型码 %u）", type];
-        // 图片消息：存档 + 触发 AI 描述，描述写进 entry 的 imageDesc 字段
-        if ([self isImageMessage:msgWrap] && [JGPTConfig shared].imageArchiveEnabled) {
-            NSString *relPath = [[JGPTImageArchive shared] archiveImageFrom:msgWrap messageKey:key];
-            if (relPath.length) {
-                entry[@"imageRef"] = relPath;
-                // 异步调 AI 描述（不阻塞），描述存到 image_desc.json
-                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                    [[JGPTImageArchive shared] describeImageAt:relPath messageKey:key];
-                });
-            }
-        }
     }
-    if (!content.length && type == 1) return nil; // 文字消息但内容为空，跳过
-    // 群聊特例：我发的群消息 from 是群号（@chatroom），isOutgoing 只看 from 会漏判，
-    // 这里额外检查 to 字段是否是我的 wxid（群消息里 to 会标记"谁发的"），
-    // 避免"我发的群消息被记成对方的话"这种上下文错乱
+    if (!content.length && type == 1) return nil;
     BOOL outgoing = [self isOutgoing:msgWrap];
-    if (!outgoing && [self isGroupMessage:msgWrap]) {
-        NSString *to = [self toOf:msgWrap];
-        NSString *me = [self selfWxid];
-        if (me.length && to.length && [to isEqualToString:me]) outgoing = YES;
-    }
     NSString *role = outgoing ? @"assistant" : @"user";
     entry[@"role"] = role;
     entry[@"content"] = content;
     entry[@"messageKey"] = key.length ? key : @"";
     entry[@"isOutgoing"] = outgoing ? @1 : @0;
+    // 第三阶段 3.1/3.2：把 m_uiCreateTime 补进 entry（timestamp），
+    // 供导入器有序插入 / reextract 时间片过滤 / 断点续传用。读不到就 0（未知时间），不瞎编。
+    NSTimeInterval tsSec = [self timestampForMessage:msgWrap];
+    if (tsSec > 0) entry[@"timestamp"] = @(tsSec);
     // 图片描述：已存档的从 JGPTImageArchive 同步取（之前存过就有，没存过返回 nil），
     // 有就写进 entry，ContextBuilder 渲染时直接拼到那一行后面
     if (entry[@"imageRef"]) {
@@ -439,8 +438,8 @@ static NSString *JGPTStr(id obj, NSString *key) {
         if (!mgr) mgr = [self service:@"WCPluginsMgr"];
         SEL sel = NSSelectorFromString(@"registerControllerWithTitle:version:controller:");
         if (!mgr || ![mgr respondsToSelector:sel]) return;
-        ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, sel, @"微信 AI 会话分析", @"2.9.8", @"JGPTMainVC");
-        JGPTLog(@"插件入口已注册（版本 2.9.3）");
+        ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, sel, @"微信 AI 会话分析", @"2.14.0", @"JGPTMainVC");
+        JGPTLog(@"插件入口已注册（版本 2.13.0）");
     } @catch (NSException *e) {
         JGPTLog(@"注册插件异常 %@", e);
     }

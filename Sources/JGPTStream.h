@@ -13,6 +13,12 @@ typedef void (^JGPTStreamDone)(NSString *accumulated, NSError *error);
                         onDelta:(JGPTStreamDelta)onDelta
                        onFinish:(JGPTStreamDone)onFinish;
 
+// H5 assistant multi-turn adapter. Messages must contain only validated role/content pairs.
++ (instancetype)startWithMessages:(NSArray<NSDictionary<NSString *, NSString *> *> *)messages
+                         laneName:(NSString *)lane
+                          onDelta:(JGPTStreamDelta)onDelta
+                         onFinish:(JGPTStreamDone)onFinish;
+
 // 判官那一路要低温、限长，避免模型写飞了 JSON 解析不出来。
 + (instancetype)startWithSystem:(NSString *)system
                            user:(NSString *)user

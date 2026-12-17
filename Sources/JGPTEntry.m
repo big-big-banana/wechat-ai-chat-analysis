@@ -1,3 +1,4 @@
+#import "JGPTImageArchive.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -19,6 +20,24 @@
 
 #pragma mark - 消息入口
 
+static void XMRecordSessionMessage(id msgWrap, NSString *chat) {
+    JGPTConfig *config = [JGPTConfig shared];
+    if (!config.enabled || !chat.length || ![config isSessionOn:chat]) return;
+    JGPTWeChat *wechat = [JGPTWeChat shared];
+    NSMutableDictionary *entry = [[wechat historyLogEntryFor:msgWrap] mutableCopy];
+    if (!entry) return;
+    if (config.imageArchiveEnabled && [wechat isImageMessage:msgWrap]) {
+        NSString *key = entry[@"messageKey"];
+        JGPTImageArchive *archive = [JGPTImageArchive shared];
+        NSString *path = [archive archiveImageFrom:msgWrap messageKey:key];
+        if (path.length) entry[@"imageRef"] = path;
+        NSString *desc = [archive descriptionForMessageKey:key];
+        if (desc.length) entry[@"imageDesc"] = desc;
+    }
+    [[JGPTMemoryStore shared] logHistoryEntry:entry forChat:chat];
+    if ([wechat isImageMessage:msgWrap] && ![wechat isOutgoing:msgWrap]) [wechat rememberImageFrom:msgWrap chat:chat];
+}
+
 static void (*orig_AsyncOnAddMsg)(id, SEL, id, id);
 static void hook_AsyncOnAddMsg(id self, SEL _cmd, id chatName, id msgWrap) {
     if (!XMHookGuardEnter()) {
@@ -27,16 +46,13 @@ static void hook_AsyncOnAddMsg(id self, SEL _cmd, id chatName, id msgWrap) {
     }
     if (orig_AsyncOnAddMsg) orig_AsyncOnAddMsg(self, _cmd, chatName, msgWrap);
     // 只给「我们自己的处理」加重入锁，原实现永远照常调用
-    static BOOL inHandle = NO;
+    static __thread BOOL inHandle = NO;
     if (inHandle) { XMHookGuardLeave(); return; }
     inHandle = YES;
     @try {
         NSString *session = [chatName isKindOfClass:[NSString class]] ? (NSString *)chatName : nil;
-        if ([[JGPTWeChat shared] typeOf:msgWrap] == 3 && ![[JGPTWeChat shared] isOutgoing:msgWrap]) {
-            NSString *chat = [[JGPTWeChat shared] isGroupMessage:msgWrap] && session.length
-                           ? session : [[JGPTWeChat shared] fromOf:msgWrap];
-            [[JGPTWeChat shared] rememberImageFrom:msgWrap chat:chat];
-        }
+        NSString *chat = [[JGPTWeChat shared] canonicalChatIDForMessage:msgWrap session:session];
+        XMRecordSessionMessage(msgWrap, chat);
         [[JGPTEngine shared] handleIncoming:msgWrap chatName:session];
     } @catch (NSException *e) {
         JGPTLog(@"新消息处理异常（AsyncOnAddMsg）%@", e);
@@ -90,8 +106,8 @@ static NSString *XMMediaPrefixIn(NSString *text) {
 
 // 返回 YES 表示已拦下，调用方必须直接 return，不要调原实现
 static BOOL XMInterceptMediaCommand(NSString *text, NSString *chat) {
-    if (!XMMediaPrefixIn(text) || !chat.length) return NO;
-    static BOOL inMedia = NO;
+    if (![JGPTConfig shared].enabled || !XMMediaPrefixIn(text) || !chat.length) return NO;
+    static __thread BOOL inMedia = NO;
     if (inMedia) return NO;
     inMedia = YES;
     [[JGPTEngine shared] handleMediaCommand:text chat:chat replyTo:chat];
@@ -108,38 +124,19 @@ static void hook_AddMsg(id self, SEL _cmd, id chatName, id msgWrap) {
     }
     if ([[JGPTWeChat shared] isOutgoing:msgWrap] && [[JGPTWeChat shared] typeOf:msgWrap] == 1) {
         NSString *text = [[JGPTWeChat shared] contentOf:msgWrap];
-        BOOL group = [[JGPTWeChat shared] isGroupMessage:msgWrap];
         NSString *session = [chatName isKindOfClass:[NSString class]] ? (NSString *)chatName : nil;
-        NSString *chat = group && session.length ? session : [[JGPTWeChat shared] toOf:msgWrap];
+        NSString *chat = [[JGPTWeChat shared] canonicalChatIDForMessage:msgWrap session:session];
         if (XMInterceptMediaCommand(text, chat)) { XMHookGuardLeave(); return; }
     }
 
     if (orig_AddMsg) orig_AddMsg(self, _cmd, chatName, msgWrap);
 
-    // 有的微信版本只走 AddMsg 不走 AsyncOnAddMsg：这里补一条入口。
-    // 引擎内部按 messageKey 去重，重复投递不会跑两遍。
-    static BOOL inIncoming = NO;
-    if (!inIncoming && ![[JGPTWeChat shared] isOutgoing:msgWrap]) {
-        inIncoming = YES;
-        @try {
-            NSString *session = [chatName isKindOfClass:[NSString class]] ? (NSString *)chatName : nil;
-            [[JGPTEngine shared] handleIncoming:msgWrap chatName:session];
-        } @catch (__unused NSException *e) {}
-        inIncoming = NO;
-    }
-
-    static BOOL inHandle = NO;
-    if (inHandle) { XMHookGuardLeave(); return; }
-    inHandle = YES;
     @try {
-        if ([[JGPTWeChat shared] isOutgoing:msgWrap]) {
-            NSString *chat = [[JGPTWeChat shared] isGroupMessage:msgWrap] ? chatName : [[JGPTWeChat shared] toOf:msgWrap];
-            NSString *text = [[JGPTWeChat shared] contentOf:msgWrap];
-            if (chat.length && text.length)
-                [[JGPTMemoryStore shared] appendHistory:@[@{@"role": @"assistant", @"content": text}] for:chat];
-        }
+        NSString *session = [chatName isKindOfClass:[NSString class]] ? chatName : nil;
+        JGPTWeChat *wechat = [JGPTWeChat shared];
+        XMRecordSessionMessage(msgWrap, [wechat canonicalChatIDForMessage:msgWrap session:session]);
+        if (![wechat isOutgoing:msgWrap]) [[JGPTEngine shared] handleIncoming:msgWrap chatName:session];
     } @catch (__unused NSException *e) {}
-    inHandle = NO;
     XMHookGuardLeave();
 }
 
@@ -159,6 +156,15 @@ static void hook_sendMsgTo(id self, SEL _cmd, id text, id usrName) {
     XMHookGuardLeave();
 }
 
+static void XMRecordOutgoingLocalMessage(id msgWrap, id chatName) {
+    JGPTWeChat *wechat = [JGPTWeChat shared];
+    if (![wechat isOutgoing:msgWrap]) return;
+    @try {
+        NSString *session = [chatName isKindOfClass:[NSString class]] ? chatName : nil;
+        XMRecordSessionMessage(msgWrap, [wechat canonicalChatIDForMessage:msgWrap session:session]);
+    } @catch (__unused NSException *e) {}
+}
+
 // 本地上屏通道（发图 / 发视频 / 部分版本的文字也走这里）
 static void (*orig_AddLocalMsg2)(id, SEL, id, id);
 static void hook_AddLocalMsg2(id self, SEL _cmd, id chatName, id msgWrap) {
@@ -168,12 +174,12 @@ static void hook_AddLocalMsg2(id self, SEL _cmd, id chatName, id msgWrap) {
     }
     if ([[JGPTWeChat shared] isOutgoing:msgWrap] && [[JGPTWeChat shared] typeOf:msgWrap] == 1) {
         NSString *text = [[JGPTWeChat shared] contentOf:msgWrap];
-        BOOL group = [[JGPTWeChat shared] isGroupMessage:msgWrap];
         NSString *session = [chatName isKindOfClass:[NSString class]] ? (NSString *)chatName : nil;
-        NSString *chat = group && session.length ? session : [[JGPTWeChat shared] toOf:msgWrap];
+        NSString *chat = [[JGPTWeChat shared] canonicalChatIDForMessage:msgWrap session:session];
         if (XMInterceptMediaCommand(text, chat)) { XMHookGuardLeave(); return; }
     }
     if (orig_AddLocalMsg2) orig_AddLocalMsg2(self, _cmd, chatName, msgWrap);
+    XMRecordOutgoingLocalMessage(msgWrap, chatName);
     XMHookGuardLeave();
 }
 
@@ -185,12 +191,12 @@ static void hook_AddLocalMsg4(id self, SEL _cmd, id chatName, id msgWrap, BOOL f
     }
     if ([[JGPTWeChat shared] isOutgoing:msgWrap] && [[JGPTWeChat shared] typeOf:msgWrap] == 1) {
         NSString *text = [[JGPTWeChat shared] contentOf:msgWrap];
-        BOOL group = [[JGPTWeChat shared] isGroupMessage:msgWrap];
         NSString *session = [chatName isKindOfClass:[NSString class]] ? (NSString *)chatName : nil;
-        NSString *chat = group && session.length ? session : [[JGPTWeChat shared] toOf:msgWrap];
+        NSString *chat = [[JGPTWeChat shared] canonicalChatIDForMessage:msgWrap session:session];
         if (XMInterceptMediaCommand(text, chat)) { XMHookGuardLeave(); return; }
     }
     if (orig_AddLocalMsg4) orig_AddLocalMsg4(self, _cmd, chatName, msgWrap, fixTime, notify);
+    XMRecordOutgoingLocalMessage(msgWrap, chatName);
     XMHookGuardLeave();
 }
 
@@ -202,12 +208,12 @@ static void hook_AddLocalMsg5(id self, SEL _cmd, id chatName, id msgWrap, BOOL f
     }
     if ([[JGPTWeChat shared] isOutgoing:msgWrap] && [[JGPTWeChat shared] typeOf:msgWrap] == 1) {
         NSString *text = [[JGPTWeChat shared] contentOf:msgWrap];
-        BOOL group = [[JGPTWeChat shared] isGroupMessage:msgWrap];
         NSString *session = [chatName isKindOfClass:[NSString class]] ? (NSString *)chatName : nil;
-        NSString *chat = group && session.length ? session : [[JGPTWeChat shared] toOf:msgWrap];
+        NSString *chat = [[JGPTWeChat shared] canonicalChatIDForMessage:msgWrap session:session];
         if (XMInterceptMediaCommand(text, chat)) { XMHookGuardLeave(); return; }
     }
     if (orig_AddLocalMsg5) orig_AddLocalMsg5(self, _cmd, chatName, msgWrap, fixTime, notify, unique);
+    XMRecordOutgoingLocalMessage(msgWrap, chatName);
     XMHookGuardLeave();
 }
 
@@ -360,19 +366,24 @@ static void XMInstallHooks(void) {
 
 __attribute__((constructor)) static void XMInit(void) {
     @autoreleasepool {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        // 第一轮：1.5s 后装 hook + 注册（给 WeChat 启动流程一点时间，
+        // WCPluginsMgr 还没初始化时注册会白做，hook 也不该太早）
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             XMInstallHooks();
             [JGPTChatCard install];
             [JGPTInlineCard install];
             [JGPTMessageMenu install];
             [[JGPTWeChat shared] registerPluginEntry];
-            [[JGPTWeChat shared] renameLegacyPluginEntries];
-            JGPTLog(@"微信 AI 会话分析 loaded");
-            [JGPTProbe run];   // 枚举 CMessageMgr 等类方法表，落盘供挑选读取接口
+            JGPTLog(@"微信 AI 会话分析 loaded（第 1 轮：hook + 插件注册）");
         });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // 第二轮：3s 后再注册一次，覆盖第一轮 WCPluginsMgr 还没就绪的极端情况
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [[JGPTWeChat shared] registerPluginEntry];
             [[JGPTWeChat shared] renameLegacyPluginEntries];
+        });
+        // 兜底：10s 后第三次注册，确保插件页最终能看到最新版本
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [[JGPTWeChat shared] registerPluginEntry];
         });
     }
 }

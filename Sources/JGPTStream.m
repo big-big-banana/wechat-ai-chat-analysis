@@ -21,9 +21,50 @@
 @property (nonatomic, copy) NSString *lane;
 @property (nonatomic, assign) double temperature;
 @property (nonatomic, assign) NSInteger maxTokens;
++ (instancetype)startWithChatMessages:(NSArray<NSDictionary<NSString *, NSString *> *> *)messages
+                             laneName:(NSString *)lane
+                          temperature:(double)temperature
+                            maxTokens:(NSInteger)maxTokens
+                              onDelta:(JGPTStreamDelta)onDelta
+                             onFinish:(JGPTStreamDone)onFinish;
 @end
 
 @implementation JGPTStream
+
++ (instancetype)startWithMessages:(NSArray<NSDictionary<NSString *,NSString *> *> *)messages
+                         laneName:(NSString *)lane
+                          onDelta:(JGPTStreamDelta)onDelta
+                         onFinish:(JGPTStreamDone)onFinish {
+    if (![messages isKindOfClass:[NSArray class]] || messages.count > 30) {
+        NSError *error = [NSError errorWithDomain:@"JGPTStream" code:2 userInfo:@{NSLocalizedDescriptionKey: @"对话上下文格式无效"}];
+        if (onFinish) dispatch_async(dispatch_get_main_queue(), ^{ onFinish(@"", error); });
+        return [self new];
+    }
+    NSMutableArray *validated = [NSMutableArray arrayWithCapacity:messages.count];
+    NSUInteger chars = 0;
+    for (NSDictionary *item in messages) {
+        if (![item isKindOfClass:[NSDictionary class]]) {
+            NSError *error = [NSError errorWithDomain:@"JGPTStream" code:2 userInfo:@{NSLocalizedDescriptionKey: @"对话上下文含非法消息"}];
+            if (onFinish) dispatch_async(dispatch_get_main_queue(), ^{ onFinish(@"", error); });
+            return [self new];
+        }
+        NSString *role = [item[@"role"] isKindOfClass:[NSString class]] ? item[@"role"] : @"";
+        NSString *content = [item[@"content"] isKindOfClass:[NSString class]] ? item[@"content"] : @"";
+        if (![@[@"system", @"user", @"assistant"] containsObject:role] || content.length > 12000) {
+            NSError *error = [NSError errorWithDomain:@"JGPTStream" code:2 userInfo:@{NSLocalizedDescriptionKey: @"对话上下文含非法消息"}];
+            if (onFinish) dispatch_async(dispatch_get_main_queue(), ^{ onFinish(@"", error); });
+            return [self new];
+        }
+        chars += content.length;
+        if (chars > 40000) {
+            NSError *error = [NSError errorWithDomain:@"JGPTStream" code:2 userInfo:@{NSLocalizedDescriptionKey: @"对话上下文超出长度限制"}];
+            if (onFinish) dispatch_async(dispatch_get_main_queue(), ^{ onFinish(@"", error); });
+            return [self new];
+        }
+        [validated addObject:@{@"role": role, @"content": content}];
+    }
+    return [self startWithChatMessages:validated laneName:lane temperature:0.8 maxTokens:0 onDelta:onDelta onFinish:onFinish];
+}
 
 + (instancetype)startWithSystem:(NSString *)system
                            user:(NSString *)user
@@ -42,12 +83,22 @@
                       maxTokens:(NSInteger)maxTokens
                         onDelta:(JGPTStreamDelta)onDelta
                        onFinish:(JGPTStreamDone)onFinish {
+    NSMutableArray *messages = [NSMutableArray array];
+    if (system.length) [messages addObject:@{@"role": @"system", @"content": system}];
+    [messages addObject:@{@"role": @"user", @"content": user ?: @""}];
+    return [self startWithChatMessages:messages laneName:lane temperature:temperature maxTokens:maxTokens onDelta:onDelta onFinish:onFinish];
+}
+
++ (instancetype)startWithChatMessages:(NSArray<NSDictionary<NSString *,NSString *> *> *)messages
+                             laneName:(NSString *)lane
+                          temperature:(double)temperature
+                            maxTokens:(NSInteger)maxTokens
+                              onDelta:(JGPTStreamDelta)onDelta
+                             onFinish:(JGPTStreamDone)onFinish {
     // temperature < 0 表示不带这个参数（有些推理模型会 400 拒掉 temperature）。
     JGPTStream *s = [[JGPTStream alloc] init];
     s.onDelta = onDelta;
     s.onFinish = onFinish;
-    s.system = system;
-    s.user = user;
     s.lane = lane;
     s.temperature = temperature;
     s.maxTokens = maxTokens;
@@ -76,10 +127,6 @@
         [req setValue:[NSString stringWithFormat:@"Bearer %@", c.apiKey] forHTTPHeaderField:@"Authorization"];
         [req setValue:c.apiKey forHTTPHeaderField:@"x-api-key"];
     }
-
-    NSMutableArray *messages = [NSMutableArray array];
-    if (system.length) [messages addObject:@{@"role": @"system", @"content": system}];
-    [messages addObject:@{@"role": @"user", @"content": user ?: @""}];
 
     NSMutableDictionary *body = [NSMutableDictionary dictionary];
     body[@"model"] = c.apiModel.length ? c.apiModel : JGPTDefaultModel;

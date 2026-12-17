@@ -70,16 +70,7 @@ static id XMWrapFromCell(id obj) {
 }
 
 static NSString *XMChatIDForWrap(id wrap) {
-    if (!wrap) return nil;
-    JGPTWeChat *w = [JGPTWeChat shared];
-    NSString *from = [w fromOf:wrap];
-    NSString *to = [w toOf:wrap];
-    if ([w isGroupMessage:wrap]) {
-        if ([from hasSuffix:@"@chatroom"]) return from;
-        if ([to hasSuffix:@"@chatroom"]) return to;
-        return from;
-    }
-    return [w isOutgoing:wrap] ? to : from;
+    return [[JGPTWeChat shared] canonicalChatIDForMessage:wrap session:nil];
 }
 
 static NSString *XMWrapText(id wrap) {

@@ -27,7 +27,6 @@ typedef void (^JGPTMediaCompletion)(NSArray<NSString *> *urls, NSString *text, N
 - (void)generateImage:(NSString *)prompt
             reference:(UIImage *)reference
            completion:(JGPTMediaCompletion)completion;
-
 // 视频（/v1/videos/generations + /v1/videos/{request_id} 轮询）
 - (void)generateVideo:(NSString *)prompt
            completion:(JGPTMediaCompletion)completion;

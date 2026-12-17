@@ -43,6 +43,10 @@ FOUNDATION_EXPORT NSString * const JGPTDefaultImageModel;
 // 视频单独分组：独立 Key（留空则回落到画图 Key / 主 Key）
 @property (nonatomic, copy) NSString *videoKey;
 @property (nonatomic, assign) NSInteger contextLines;
+// P4.5：统一上下文 Token 预算（粗估算值，≠ 模型真实 token 数）。
+//   0 = 不裁剪（保持旧行为）；>0 = 各分析入口按此预算裁剪当前上下文包。
+//   旧版本无此配置 → 默认 0（安全，行为不变）。当前消息/笔记为最小必要上下文，裁剪不会丢。
+@property (nonatomic, assign) NSInteger contextBudget;
 @property (nonatomic, assign) JGPTThinkingMode thinkingMode;
 
 - (NSString *)resolvedBase;
@@ -65,6 +69,10 @@ FOUNDATION_EXPORT NSString * const JGPTDefaultImageModel;
 @property (nonatomic, assign) BOOL quoteMode;
 @property (nonatomic, assign) BOOL replyAllFriends;
 @property (nonatomic, assign) BOOL memoryEnabled;
+// 图片存档：聊天里的图片消息自动存档 + AI 描述，描述写进上下文反哺分析。
+// 默认开。存档到 Library/Application Support/WeChatAIAnalysis/images/，
+// 描述存到 image_desc.json（messageKey -> 描述文本），分析时按 messageKey 取。
+@property (nonatomic, assign) BOOL imageArchiveEnabled;
 // 分析别人发来的消息时，「最近对话」窗口里要不要包含我自己发出去的（含自动回复）消息。
 // 默认 NO：分析"对方刚发来的这条"时，把我自己之前回过什么也塞进去，既可能干扰判断
 // （模型拿我的回复当"对方说的话"理解），也违背直觉（"我只是想分析这一条"）。
@@ -82,6 +90,15 @@ FOUNDATION_EXPORT NSString * const JGPTDefaultImageModel;
 - (BOOL)isSessionOn:(NSString *)wxid;
 - (void)setSession:(NSString *)wxid on:(BOOL)on;
 - (void)clearSession:(NSString *)wxid;
+
+// 第三阶段 3.2（2.10.3）：记忆提取白名单（手动「重新提取」/ 全量回填的会话闸门）。
+// 空集合 = 不限制（允许所有会话）；一旦加入任意会话，则只有白名单内的会话允许提取记忆。
+// 与自动回复开关（isSessionOn）相互独立：白名单只约束「记忆提取」，不约束自动回复。
+- (NSSet<NSString *> *)memoryExtractWhitelist;
+- (BOOL)isMemoryExtractAllowed:(NSString *)wxid;   // 白名单空→YES；非空→仅白名单内
+- (void)addMemoryExtractWhitelist:(NSString *)wxid;
+- (void)removeMemoryExtractWhitelist:(NSString *)wxid;
+- (void)clearMemoryExtractWhitelist;
 
 // 每个联系人单独选「自动发第几条」
 - (NSInteger)autoReplyIndexFor:(NSString *)wxid;

@@ -33,6 +33,11 @@ typedef NS_ENUM(NSInteger, JGPTMemoryStatus) {
 @property (nonatomic, assign) JGPTMemoryStatus status;
 @property (nonatomic, copy) NSString *supersededBy;      // memoryId，status=superseded 时填，否则为空
 @property (nonatomic, assign) BOOL isModelInference;      // 冗余便捷字段，调用方一眼判断（type==Inference 时必须为 YES，其它必须 NO）
+// 用户批注：手动给这条记忆留的话（"其实他是老板"），AI 会据此调整这条记忆，
+// 批注原文也留在这里，详情页能看到"这条被用户修正过"
+@property (nonatomic, copy) NSString *annotation;
+// H5 的用户分类独立于解析器使用的原生枚举。
+@property (nonatomic, copy) NSString *workspaceCategory;
 
 - (NSDictionary *)dictionaryRepresentation;
 + (instancetype)itemWithDictionary:(NSDictionary *)dict;
@@ -45,6 +50,7 @@ typedef NS_ENUM(NSInteger, JGPTMemoryOpType) {
     JGPTMemoryOpUpdate,       // 更新已有记忆的某个字段（比如 confidence 上调/下调）
     JGPTMemoryOpSupersede,    // 用 replacement 替代 target（旧版本保留，标记 superseded，不删）
     JGPTMemoryOpMarkDisputed, // target 说法和 replacement 冲突，没有可靠依据判断谁对，两条都标记 disputed，不静默覆盖
+    JGPTMemoryOpKeep,         // 批注不影响这条记忆（"记的就是它，不用再改"），什么都不做
 };
 
 @interface JGPTMemoryOp : NSObject
@@ -60,6 +66,7 @@ typedef NS_ENUM(NSInteger, JGPTMemoryOpType) {
 // 这条结果对应的消息 key（引擎去重 / 卡片匹配都用它）
 @property (nonatomic, copy) NSString *messageKey;
 @property (nonatomic, copy) NSString *sourceText;
+@property (nonatomic, assign) NSTimeInterval sourceTimestamp;
 @property (nonatomic, copy) NSString *contactName;
 
 @property (nonatomic, copy) NSString *intent;

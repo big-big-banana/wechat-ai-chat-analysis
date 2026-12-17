@@ -9,8 +9,13 @@
 #import "JGPTInlineCard.h"
 #import "JGPTMediaLog.h"
 #import "JGPTContextBuilder.h"
+#import "JGPTContextPackage.h"       // JGPTContextTaskType / JGPTLongTermMemoryMode
+#import "JGPTSearchIndex.h"         // JGPTSearchIndex（P4.5 统一引擎检索）
+#import "JGPTQueryUnderstanding.h"  // JGPTQueryUnderstanding / Builder（规则查询理解）
+#import "JGPTTimeSemantics.h"       // JGPTTimeRef（unknown 时间引用）
 #import "JGPTMemoryExtractor.h"
 #import "JGPTMemoryResolver.h"
+#import "JGPTMemoryBackfill.h"
 
 // JGPTInlineCard.m 里的高度缓存失效函数（手动解除折叠时同步调用）
 extern void XMSwipeCardHeightCache(NSString *msgKey);
@@ -32,18 +37,6 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
 - (void)lockAndStore:(JGPTJudgeResult *)result key:(NSString *)key;
 - (void)extractAndStoreLongTermMemoriesForChat:(NSString *)chat;
 @end
-
-static NSString *XMChatOfWrapLocal(id wrap) {
-    JGPTWeChat *w = [JGPTWeChat shared];
-    NSString *from = [w fromOf:wrap];
-    NSString *to = [w toOf:wrap];
-    if ([w isGroupMessage:wrap]) {
-        if ([from hasSuffix:@"@chatroom"]) return from;
-        if ([to hasSuffix:@"@chatroom"]) return to;
-        return from;
-    }
-    return [w isOutgoing:wrap] ? to : from;
-}
 
 @implementation JGPTEngine
 
@@ -69,6 +62,35 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     return self;
 }
 
+// P4.5 / 补充修正：取「某条消息自身发送时间」作为查询驱动的 referenceTime（红线：用消息发送时间，不用导入时间）。
+// 从历史库按 messageKey 反查该条的 timestamp；
+//   - 查到可信 timestamp（>0 且非无效值）→ 返回它；
+//   - 查不到 / 记录不存在 / timestamp 无效（<=0、非有限）→ 返回 0（= JGPTTimeRef unknown 哨兵），
+//     绝不用当前时间或导入时间冒充原始消息发送时间。
+// 0 会被 JGPTContextBuilder 透传给 P3（JGPTRelativeTime resolve:referenceTime:0 → [JGPTTimeRef unknown]），
+// 从而不触发错误的相对时间推断。
+- (NSTimeInterval)referenceTimeForChat:(NSString *)chat messageKey:(NSString *)key {
+    if (key.length) {
+        NSArray<NSDictionary *> *hits = [[JGPTMemoryStore shared] historyEntriesForMessageKeys:@[key] chat:chat];
+        for (NSDictionary *e in hits) {
+            NSTimeInterval ts = JGPTDouble(e[@"timestamp"]);
+            // 无效值判定：ts 必须是有限的正数（>0 且 !isinf/isnan）才可信；否则视为缺失
+            if (ts > 0 && isfinite(ts) && !isnan(ts)) return ts;
+        }
+    }
+    return 0; // unknown：交 P3 时间语义层生成 JGPTTimeRef unknown，不用当前时间兜底
+}
+
+// P4.5：统一的「起草」上下文包。走查询驱动引擎（检索 + 长期记忆 + 时间语义 + 去重 + 预算），
+// 再叠加 Draft 任务类型；保证手动/自动/换一批的起草步都用同一套上下文结构（s 检索结果可进 Draft Prompt）。
+- (JGPTContextPackage *)draftContextPackageForResult:(JGPTJudgeResult *)result mode:(JGPTLongTermMemoryMode)mode {
+    JGPTConfig *config = [JGPTConfig shared];
+    NSTimeInterval timestamp = result.sourceTimestamp ?: [self referenceTimeForChat:result.chatID messageKey:result.messageKey];
+    JGPTContextPackage *pkg = [JGPTContextBuilder packageForAnalysis:result.sourceText chatID:result.chatID messageKey:result.messageKey referenceTime:timestamp windowLines:MAX(config.contextLines, 6) tokenBudget:config.contextBudget longTermMemoryMode:mode];
+    pkg.taskType = JGPTContextTaskDraft;
+    return pkg;
+}
+
 #pragma mark - 过滤
 
 - (BOOL)shouldHandle:(id)msgWrap chatName:(NSString *)chatName {
@@ -82,16 +104,9 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     if (!from.length) return NO;
 
     NSString *content = [[JGPTWeChat shared] contentOf:msgWrap] ?: @"";
-    BOOL group = [[JGPTWeChat shared] isGroupMessage:msgWrap];
-    // 群聊的会话 ID 是群号，不是发言人
-    NSString *chat = group ? (chatName.length ? chatName : from) : from;
-
-    // 只有开了这个会话的开关才跑（私聊可额外用「对所有好友生效」放行）。
-    // 群聊会话号偶尔被解析成发言人，两个都认一下。
-    // 只有当前会话的开关打开才分析；不再用「对所有好友生效」兜底，
-    // 否则所有联系人都会跑，用户看不到卡片却一直在消耗额度。
-    BOOL sessionOn = [c isSessionOn:chat] || [c isSessionOn:from];
-    if (!sessionOn) return NO;
+    NSString *chat = [[JGPTWeChat shared] canonicalChatIDForMessage:msgWrap session:chatName];
+    if (!chat.length || ![c isSessionOn:chat]) return NO;
+    BOOL group = [chat hasSuffix:@"@chatroom"];
 
     // 群聊默认要 @ 才处理；但 #画图 / #视频 这类显式指令不用 @
     BOOL mediaCommand = [content containsString:@"#画图"] || [content containsString:@"#绘图"]
@@ -207,9 +222,8 @@ static NSString *XMChatOfWrapLocal(id wrap) {
         if (dup) return;
     }
 
-    BOOL group = [[JGPTWeChat shared] isGroupMessage:msgWrap];
-    NSString *from = [[JGPTWeChat shared] fromOf:msgWrap];
-    NSString *chat = (group && chatName.length) ? chatName : from;
+    NSString *chat = [[JGPTWeChat shared] canonicalChatIDForMessage:msgWrap session:chatName];
+    BOOL group = [chat hasSuffix:@"@chatroom"];
     NSString *text = [[JGPTWeChat shared] contentOf:msgWrap] ?: @"";
     if (group) text = [[JGPTWeChat shared] stripGroupSenderPrefix:text];
     text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -247,6 +261,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     JGPTJudgeResult *local = [self placeholderJudge:text chat:chat];
     local.contactName = note.displayName;
     local.messageKey = key;
+    local.sourceTimestamp = [[JGPTWeChat shared] timestampForMessage:msgWrap];
     if (closing) local.detail = @"closing";
     [self cacheResult:local];
     // 新消息自动分析：默认折叠成一条「▸ 展开分析」小条，不打断当前阅读；
@@ -268,22 +283,23 @@ static NSString *XMChatOfWrapLocal(id wrap) {
 
     [[NSNotificationCenter defaultCenter] postNotificationName:JGPTResultNotification object:local];
     [JGPTInlineCard refreshVisibleChatList];
-    // 带上这条消息的 messageKey，供长期记忆「来源消息追溯」用
-    [[JGPTMemoryStore shared] appendHistory:@[@{@"role": @"user", @"content": text}] for:chat messageKey:key];
+    // 这条消息的历史记录由 JGPTEntry.m 的 hook 层统一写（任意类型、按 messageKey 去重），
+    // 不再在这里单独 append 一次，避免两个入口写同一份数据产生不一致
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [self runPipelineFor:text chat:chat note:note key:key];
+        [self runPipelineFor:text chat:chat note:note key:key timestamp:local.sourceTimestamp closing:closing];
     });
 }
 
-- (void)runPipelineFor:(NSString *)text chat:(NSString *)chat note:(JGPTMemoryNote *)note key:(NSString *)key {
+- (void)runPipelineFor:(NSString *)text chat:(NSString *)chat note:(JGPTMemoryNote *)note key:(NSString *)key timestamp:(NSTimeInterval)timestamp closing:(BOOL)closing {
     JGPTConfig *c = [JGPTConfig shared];
     BOOL isGroup = [[JGPTWeChat shared] isGroup:chat];
 
     JGPTJudgeResult *result = [self placeholderJudge:text chat:chat];
     result.contactName = note.displayName;
     result.messageKey = key;
-    if ([[self cachedResultFor:chat].detail isEqualToString:@"closing"]) result.detail = @"closing";
+    result.sourceTimestamp = timestamp;
+    if (closing) result.detail = @"closing";
     [self lockAndStore:result key:key];
     NSString *publishKey = key.length ? key : [NSString stringWithFormat:@"%@|%@", chat, text];
 
@@ -293,7 +309,8 @@ static NSString *XMChatOfWrapLocal(id wrap) {
             [self finish:result chat:chat note:note];
             return;
         }
-        JGPTContextPackage *draftPkg = [JGPTContextBuilder packageForDraft:result chatID:chat windowLines:MAX(c.contextLines, 6)];
+        // P4.5：自动分析起草接入统一引擎 + 预算（referenceTime = 该消息发送时间）
+        JGPTContextPackage *draftPkg = [self draftContextPackageForResult:result mode:JGPTLongTermMemoryModeCompact];
         NSString *prompt = [JGPTPrompts draftPromptWithResult:result package:draftPkg tones:c.tones realTone:c.realTone count:c.replyCount];
         // 流式起草：边生成边把已经完整的建议回复推进卡片，看起来是逐条冒出来的。
         __block NSInteger lastCount = 0;
@@ -327,7 +344,10 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     }
 
     NSString *sys = [JGPTPrompts judgeSystemPrompt];
-    JGPTContextPackage *judgePkg = [JGPTContextBuilder packageForJudge:text chatID:chat windowLines:MAX(c.contextLines, 6)];
+    // P4.5：自动分析 Judge 接入统一查询驱动引擎（查询=待分析消息，referenceTime=该消息发送时间，预算=统一配置）。
+    // 不是无条件全历史检索：窗口仍按 contextLines，检索结果只作「相关补充」，不替代窗口。
+    NSTimeInterval refNow = result.sourceTimestamp ?: [self referenceTimeForChat:chat messageKey:key];
+    JGPTContextPackage *judgePkg = [JGPTContextBuilder packageForAnalysis:text chatID:chat messageKey:key referenceTime:refNow windowLines:MAX(c.contextLines, 6) tokenBudget:c.contextBudget longTermMemoryMode:JGPTLongTermMemoryModeCompact];
     NSString *usr = [JGPTPrompts judgeUserPromptWithPackage:judgePkg contact:note.displayName group:isGroup];
     __block NSString *lastHumanRead = nil;
 
@@ -559,12 +579,11 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     if ([result.detail isEqualToString:@"closing"]) return;
     if ([result.shouldReply containsString:@"先想清楚"]) return;
     JGPTConfig *c = [JGPTConfig shared];
-    if (!c.autoReplyEnabled) return;
+    if (!c.enabled || !c.autoReplyEnabled || ![c isSessionOn:chat]) return;
     [self.lock lock];
     id wrap = self.lastIncoming[chat];
     [self.lock unlock];
-    if (wrap && ![self autoReplyAllowedFor:wrap chat:chat]) return;
-    if (!wrap && ![c isSessionOn:chat]) return;
+    if (!wrap || !result.messageKey.length || ![result.messageKey isEqual:[[JGPTWeChat shared] messageKey:wrap]] || ![self autoReplyAllowedFor:wrap chat:chat]) return;
     NSInteger want = [c autoReplyIndexFor:chat];
     NSInteger idx = MIN(MAX(0, want), (NSInteger)result.replies.count - 1);
     [self sendReplyAtIndex:idx of:result];
@@ -579,24 +598,25 @@ static NSString *XMChatOfWrapLocal(id wrap) {
         [self.lock lock];
         quoted = self.lastIncoming[result.chatID];
         [self.lock unlock];
+        if (!result.messageKey.length || ![result.messageKey isEqual:[[JGPTWeChat shared] messageKey:quoted]]) quoted = nil;
     }
     [[JGPTWeChat shared] sendText:text to:result.chatID quote:quoted];
-    [[JGPTMemoryStore shared] appendHistory:@[@{@"role": @"assistant", @"content": result.replies[index]}] for:result.chatID];
+    // 这条发出去的消息会被 JGPTWeChat.sendText 底层调用的 AddMsg/AddLocalMsg 触发
+    // JGPTEntry.m 的 hook，自动写进历史（带 messageKey、任意类型去重），不用在这里再补一条
     return YES;
 }
 
 - (void)regenerate:(JGPTJudgeResult *)result completion:(void (^)(JGPTJudgeResult *))completion {
     if (!result) return;
     JGPTConfig *c = [JGPTConfig shared];
-    // 换一批是"接着我刚才说的继续生成"，这里要看到我自己之前的回复，
-    // 所以显式传 includeOwnReplies:YES，覆盖默认（默认不把自己发出去的塞进分析上下文）
-    JGPTContextPackage *pkg = [JGPTContextBuilder packageForTask:JGPTContextTaskDraft
-                                                  currentMessage:result.sourceText
-                                                          chatID:result.chatID
-                                                       windowLines:MAX(c.contextLines, 6)
-                                                        tokenBudget:0
-                                                  longTermMemoryMode:JGPTLongTermMemoryModeCompact
-                                                   includeOwnReplies:YES];
+    // P4.5：换一批接入统一查询驱动引擎（与手动/自动共用 Builder + 预算 + 检索 + 理解）。
+    //   - 查询文本 = 原分析任务的消息（result.sourceText），保持「重新生成同一条」不更换会话/消息；
+    //   - referenceTime = 该消息自身发送时间（不用导入/当前时间）；
+    //   - tokenBudget = 统一配置（不再传 0，不绕过预算）；
+    //   - 不重新导入、不重复写记忆（记忆提取在 finish:/手动完成路径已触发，换一批只重组上下文）；
+    //   - P4.5 补充修正：恢复「换一批 = Full 长期记忆」语义（全量事实 + 推断），
+    //     仍走统一引擎（检索 + 去重 + 预算 + 时间语义），Full 记忆与检索记忆按 memoryId 双通道去重。
+    JGPTContextPackage *pkg = [self draftContextPackageForResult:result mode:JGPTLongTermMemoryModeFull];
     NSString *prompt = [JGPTPrompts draftPromptWithResult:result package:pkg tones:c.tones realTone:c.realTone count:c.replyCount];
     result.replies = @[];
     result.status = @"streaming";
@@ -638,7 +658,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
 
 - (void)updateMemory:(JGPTMemoryNote *)note chat:(NSString *)chat {
     JGPTConfig *c = [JGPTConfig shared];
-    if (!c.memoryEnabled) return;
+    if (!c.enabled || !c.memoryEnabled || ![c isSessionOn:chat]) return;
     if (!c.apiKey.length && c.currentNeedsKey) return;
     if (![[JGPTMemoryStore shared] shouldSummarize:chat]) return;
 
@@ -650,12 +670,13 @@ static NSString *XMChatOfWrapLocal(id wrap) {
 
     [[JGPTClient shared] chatWithSystem:@"你只输出 JSON。" user:prompt laneName:@"chat"
                              completion:^(NSDictionary *json, NSString *raw, NSError *error) {
+        if (!c.enabled || !c.memoryEnabled || ![c isSessionOn:chat]) return;
         NSString *content = [JGPTClient extractMessageContent:json];
         NSDictionary *parsed = content ? [JGPTClient parseJSONLoose:content] : nil;
         if (!parsed) return;
         JGPTMemoryNote *fresh = [[JGPTMemoryStore shared] noteFor:chat];
         void (^setIf)(NSString *, NSString *) = ^(NSString *k, NSString *v) {
-            if (v.length) [fresh setValue:v forKey:k];
+            if ([v isKindOfClass:[NSString class]] && v.length) [fresh setValue:v forKey:k];
         };
         setIf(@"relation", parsed[@"relation"]);
         setIf(@"about", parsed[@"about"]);
@@ -714,7 +735,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     NSString *text = [w contentOf:msgWrap] ?: @"";
     if ([w isGroupMessage:msgWrap]) text = [w stripGroupSenderPrefix:text];
     text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (!chat.length) chat = XMChatOfWrapLocal(msgWrap);
+    chat = [w canonicalChatIDForMessage:msgWrap session:chat];
     if (!chat.length || !text.length) {
         [JGPTCommon toast:@"这条消息读不到内容"];
         return;
@@ -746,6 +767,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     result.contactName = note.displayName.length ? note.displayName : [w displayNameFor:chat];
     result.messageKey = key;
     result.status = @"streaming";
+    result.sourceTimestamp = [w timestampForMessage:msgWrap];
     result.replies = @[];
     [self lockAndStore:result key:key];
     // 手动分析这条消息前，先确认它不在折叠集合里：
@@ -765,14 +787,18 @@ static NSString *XMChatOfWrapLocal(id wrap) {
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSString *sys = [JGPTPrompts judgeSystemPrompt];
-        JGPTContextPackage *judgePkg = [JGPTContextBuilder packageForJudge:text chatID:chat windowLines:MAX(c.contextLines, 6)];
+        // P4.5：手动分析接入统一查询驱动上下文引擎（与自动分析/换一批共用同一 Builder + 预算规则）。
+        // 查询文本 = 待分析的这条消息；referenceTime = 该消息自身发送时间（缺失兜底当前时刻，不用导入时间）。
+        NSTimeInterval refNow = result.sourceTimestamp ?: [self referenceTimeForChat:chat messageKey:key];
+        JGPTContextPackage *judgePkg = [JGPTContextBuilder packageForAnalysis:text chatID:chat messageKey:key referenceTime:refNow windowLines:MAX(c.contextLines, 6) tokenBudget:c.contextBudget longTermMemoryMode:JGPTLongTermMemoryModeCompact];
         NSString *usr = [JGPTPrompts judgeUserPromptWithPackage:judgePkg contact:note.displayName group:isGroup];
         NSString *publishKey = key.length ? key : [NSString stringWithFormat:@"%@|%@", chat, text];
         __block NSString *lastHumanRead = nil;
 
         void (^afterJudge)(void) = ^{
             dispatch_async(dispatch_get_main_queue(), ^{
-                JGPTContextPackage *draftPkg = [JGPTContextBuilder packageForDraft:result chatID:chat windowLines:MAX(c.contextLines, 6)];
+                // P4.5：手动分析起草走统一引擎 + 预算（与自动分析同一结构，检索结果进 Draft Prompt）
+                JGPTContextPackage *draftPkg = [self draftContextPackageForResult:result mode:JGPTLongTermMemoryModeCompact];
                 NSString *prompt = [JGPTPrompts draftPromptWithResult:result package:draftPkg
                                                         tones:c.tones realTone:c.realTone count:c.replyCount];
                 __block NSInteger lastCount = 0;
@@ -845,7 +871,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
 - (void)lockAndStore:(JGPTJudgeResult *)result key:(NSString *)key {
     if (!result || !result.chatID.length) return;
     [self.lock lock];
-    self.cache[result.chatID] = result;
+    [self cacheResult:result];
     [self.lock unlock];
     if (key.length) {
         [self.lock lock];
@@ -857,10 +883,79 @@ static NSString *XMChatOfWrapLocal(id wrap) {
 
 // 长期记忆：分析完成后，异步从「最近的对话」里提取候选记忆，交给 Resolver 判断
 // 是新增/更新/替代/标争议，最后由 Store 落库。不阻塞当前回复流程。
+// 第三阶段 3.1/3.2：按时间片回填记忆（reextract）。
+// 复用 JGPTMemoryExtractor，窗口限定在 [fromTime, toTime]：
+// 时间戳为 0（未知时间）的记录，只在 fromTime==0 时才纳入，避免把「没有时间的旧记录」
+// 当成「这段时间」的记忆。供导入历史后一次性把记忆补上，而不是全量重提。
+- (void)reextractMemoriesForChat:(NSString *)chat
+                        fromTime:(NSTimeInterval)fromTime
+                          toTime:(NSTimeInterval)toTime
+                      completion:(void (^)(NSInteger opsCount, NSError *error))completion {
+    if (!chat.length) { if (completion) completion(0, nil); return; }
+    JGPTConfig *c = [JGPTConfig shared];
+    if (!c.memoryEnabled) { if (completion) completion(0, nil); return; }
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        JGPTMemoryStore *store = [JGPTMemoryStore shared];
+        NSArray *raw = [store historyFor:chat];
+        NSMutableArray *transcript = [NSMutableArray array];
+        for (NSDictionary *m in raw) {
+            double t = JGPTDouble(m[@"timestamp"]);
+            if (t > 0) {
+                if (fromTime > 0 && t < fromTime) continue;
+                if (toTime > 0 && t > toTime) continue;
+            } else if (fromTime > 0) {
+                continue; // 有时间下界时，无时间戳的不算在窗口内
+            }
+            [transcript addObject:m];
+        }
+        if (!transcript.count) {
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(0, nil); });
+            return;
+        }
+        NSArray *existing = [store activeItemsForChatID:chat];
+        [JGPTMemoryExtractor extractFromTranscript:transcript chatID:chat existing:existing completion:^(NSArray *candidates, NSError *error) {
+            if (error || !candidates.count) {
+                dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(0, error); });
+                return;
+            }
+            NSMutableArray *ops = [NSMutableArray array];
+            for (JGPTMemoryItem *candidate in candidates) {
+                NSArray *resolved = [JGPTMemoryResolver resolveCandidate:candidate relatedMemories:existing];
+                [ops addObjectsFromArray:resolved];
+            }
+            NSInteger count = (NSInteger)ops.count;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [store applyMemoryOps:ops];
+                if (completion) completion(count, nil);
+            });
+        }];
+    });
+}
+
+// 第三阶段 3.2（2.10.2）：手动全量分批回填。委托给 JGPTMemoryBackfill，
+// 与自动增量的进度互不覆盖（独立水位文件 + 独立 running 标记）。
+- (void)reextractAllForChat:(NSString *)chat
+                   progress:(void (^)(NSString *chat, NSDictionary *progressInfo))progress
+                 completion:(void (^)(NSString *chat, NSDictionary *progressInfo, BOOL finished, BOOL cancelled, NSError *error))completion {
+    if (!chat.length) {
+        if (completion) completion(chat, nil, YES, NO, nil);
+        return;
+    }
+    [JGPTMemoryBackfill.shared startForChat:chat
+                                   batchSize:0
+                                  tokenBudget:0
+                                     progress:^(NSString *c, NSDictionary *info) {
+        if (progress) progress(c, info);
+     } completion:^(NSString *c, NSDictionary *info, BOOL finished, BOOL cancelled, NSError *error) {
+        if (completion) completion(c, info, finished, cancelled, error);
+    }];
+}
+
 - (void)extractAndStoreLongTermMemoriesForChat:(NSString *)chat {
     if (!chat.length) return;
     JGPTConfig *c = [JGPTConfig shared];
-    if (!c.memoryEnabled) return;
+    if (!c.enabled || !c.memoryEnabled || ![c isSessionOn:chat]) return;
 
     [self.lock lock];
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
@@ -871,10 +966,11 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     if (!due) return;
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        if (!c.enabled || !c.memoryEnabled || ![c isSessionOn:chat]) return;
         JGPTMemoryStore *store = [JGPTMemoryStore shared];
         // 提取用的窗口：比实时回复窗口大一些（长期记忆关心的是"这段时间发生了什么"，
-        // 不是只看最近 3~6 条），取最近 30 条原始记录
-        NSArray *transcript = [store recentHistoryFor:chat limit:30];
+        // 不是只看最近 3~6 条），取全部历史（不做窗口限制，"这段时间发生了什么"是长期记忆的核心）
+        NSArray *transcript = [store fullHistoryFor:chat];
         if (!transcript.count) return;
 
         NSArray *existing = [store activeItemsForChatID:chat];
@@ -888,7 +984,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
             }
 
             dispatch_async(dispatch_get_main_queue(), ^{
-                [store applyMemoryOps:ops];
+                if (c.enabled && c.memoryEnabled && [c isSessionOn:chat]) [store applyMemoryOps:ops];
             });
         }];
     });
@@ -912,7 +1008,7 @@ static NSString *XMChatOfWrapLocal(id wrap) {
     }
 
     // 图生图：优先用会话里最近收到的一张图（先发图，再发「#改图 换成油画风」）
-    UIImage *reference = isImage ? [[JGPTWeChat shared] lastImageFor:chat] : nil;
+    UIImage *reference = isEdit ? [[JGPTWeChat shared] lastImageFor:chat] : nil;
     if (!prompt.length && isEdit) prompt = @"按原图风格自然优化";
     if (!prompt.length) {
         [JGPTCommon toast:(isImage
@@ -986,7 +1082,8 @@ static NSString *XMChatOfWrapLocal(id wrap) {
 - (void)cacheResult:(JGPTJudgeResult *)result {
     if (!result.chatID.length) return;
     [self.lock lock];
-    self.cache[result.chatID] = result;
+    JGPTJudgeResult *current = self.cache[result.chatID];
+    if (current.sourceTimestamp <= result.sourceTimestamp || [current.messageKey isEqual:result.messageKey]) self.cache[result.chatID] = result;
     [self.lock unlock];
 }
 

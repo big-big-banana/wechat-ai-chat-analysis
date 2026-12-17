@@ -1,6 +1,7 @@
 #import "JGPTMemoryExtractor.h"
 #import "JGPTClient.h"
 #import "JGPTCommon.h"
+#import "JGPTTimeSemantics.h"
 
 // 只提取「对话里明确说了 / 明确做了」的信息，不推测没出现的细节。
 // 事实和推断分开：能确定对方说了/做了什么 → 事实类（confidence 按证据强弱给 0.7~1.0）；
@@ -12,6 +13,7 @@ static NSString * const kExtractSystem =
     @"state（对方目前处于什么状态，比如最近很忙/情绪不好，是会随时间变化的）、"
     @"inference（你对对方的推断，比如『感觉 ta 有点敷衍』，这类永远标成 inference，不许当成事实）。"
     @"只提取对话里真的出现过的信息，对话没提到的细节一律不要编造；无法确认就宁可少提取，不要硬凑。"
+ @"重要（时间语义）：每行开头的[月/日 时:分]是该条消息的发送时间。“昨天/上周/上个月/刚才/最近”等相对时间，一律以【该行自己的发送时间】为基准解析，绝不能用当前提问时间或导入时间；解析结果填进 timeRef（anchor=Unix秒，precision 取粒度，推断出来的标 source=inferred、confidence 上限 0.8；没把握就 anchor 留 0、precision=unknown，不编造）。"
     @"输出格式：{\"items\":[{\"type\":\"profile|preference|event|promise|state|inference\","
     "\"content\":\"一句话，不带『我感觉』这类犹豫语气（inference 类可以带）\","
     "\"confidence\":0.0~1.0,\"sourceMessageIds\":[\"对应消息的 messageKey，没有就给空数组\"],"
@@ -25,8 +27,18 @@ static NSString *XMFormatTranscript(NSArray<NSDictionary *> *transcript) {
         NSString *content = JGPTString(m[@"content"]);
         if (!content.length) continue;
         NSString *key = JGPTString(m[@"messageKey"]);
-        if (key.length) [lines addObject:[NSString stringWithFormat:@"%@：%@  （messageKey: %@）", role, content, key]];
-        else [lines addObject:[NSString stringWithFormat:@"%@：%@", role, content]];
+        // P3.1：每行带上该消息的发送时间（[M月d日 HH:mm]），作为相对时间解析基准；
+        // 缺 timestamp 的旧数据标「无时间」，不用导入/当前时间伪造
+        double ts = JGPTDouble(m[@"timestamp"]);
+        NSString *when;
+        if (ts > 0) {
+            NSDateFormatter *df = [NSDateFormatter new];
+            df.dateFormat = @"M月d日 HH:mm"; df.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
+            when = [df stringFromDate:[NSDate dateWithTimeIntervalSince1970:ts]];
+        } else when = @"无时间";
+        NSString *prefix = [NSString stringWithFormat:@"[%@] %@：", when, role];
+        if (key.length) [lines addObject:[NSString stringWithFormat:@"%@%@  （messageKey: %@）", prefix, content, key]];
+        else [lines addObject:[NSString stringWithFormat:@"%@%@", prefix, content]];
     }
     return [lines componentsJoinedByString:@"\n"];
 }
@@ -109,6 +121,12 @@ static NSString *XMFormatTranscript(NSArray<NSDictionary *> *transcript) {
             m.sourceMessageIds = [ids isKindOfClass:[NSArray class]] ? ids : @[];
 
             m.occurredAt = [self parseOccurredAt:JGPTString(raw[@"occurredAt"])];
+            // P3.1：解析模型给的 timeRef（更结构化的时间）；缺/错就退回 occurredAt，不编造
+            NSDictionary *tr = [raw[@"timeRef"] isKindOfClass:[NSDictionary class]] ? raw[@"timeRef"] : nil;
+            if (tr.count) {
+                double anchor = [tr[@"anchor"] doubleValue];
+                if (anchor > 0 && m.occurredAt <= 0) m.occurredAt = anchor; // 只补 occurredAt 主字段，保持兼容
+            }
 
             m.createdAt = [[NSDate date] timeIntervalSince1970];
             m.status = JGPTMemoryStatusActive;

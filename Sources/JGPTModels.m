@@ -28,6 +28,8 @@
     d[@"status"] = @(self.status);
     if (self.supersededBy.length) d[@"supersededBy"] = self.supersededBy;
     d[@"isModelInference"] = @(self.isModelInference);
+    if (self.annotation) d[@"annotation"] = self.annotation;
+    if (self.workspaceCategory.length) d[@"workspaceCategory"] = self.workspaceCategory;
     return d;
 }
 
@@ -46,6 +48,9 @@
     m.confidence = [get(@"confidence") doubleValue];
     m.status = (JGPTMemoryStatus)[get(@"status") integerValue];
     m.supersededBy = get(@"supersededBy");
+    m.annotation = get(@"annotation");
+    id workspaceCategory = get(@"workspaceCategory");
+    if ([workspaceCategory isKindOfClass:NSString.class]) m.workspaceCategory = workspaceCategory;
     // 严格校验事实/推断不混淆：type==Inference 时 isModelInference 必须为 YES，反之必须为 NO；
     // 读到不一致的旧数据时按 type 纠正，不让脏数据带病流入后续逻辑。
     m.isModelInference = (m.type == JGPTMemoryTypeInference);
@@ -106,6 +111,7 @@
     put(@"chatID", self.chatID);
     put(@"messageKey", self.messageKey);
     put(@"sourceText", self.sourceText);
+    put(@"sourceTimestamp", @(self.sourceTimestamp));
     put(@"contactName", self.contactName);
     put(@"intent", self.intent);
     put(@"intentOptions", self.intentOptions);
@@ -137,6 +143,7 @@
     r.chatID = get(@"chatID");
     r.messageKey = get(@"messageKey");
     r.sourceText = get(@"sourceText");
+    if ([dict[@"sourceTimestamp"] respondsToSelector:@selector(doubleValue)]) r.sourceTimestamp = [dict[@"sourceTimestamp"] doubleValue];
     r.contactName = get(@"contactName");
     r.intent = get(@"intent");
     r.intentOptions = get(@"intentOptions") ?: @[];
