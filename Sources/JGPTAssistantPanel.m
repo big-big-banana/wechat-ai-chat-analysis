@@ -459,7 +459,7 @@ static const void *kJGPTPanelKey = &kJGPTPanelKey;
         for (UIBarButtonItem *b in [arr copy]) {
             if ([b.accessibilityLabel isEqualToString:@"微信 AI 会话分析"]) [arr removeObject:b];
         }
-        item.rightBarButtonItems = arr.count ? arr : nil;
+        if (arr.count != item.rightBarButtonItems.count) item.rightBarButtonItems = arr.count ? arr : nil;
         if ([item.rightBarButtonItem.accessibilityLabel isEqualToString:@"微信 AI 会话分析"]) {
             item.rightBarButtonItem = nil;
         }

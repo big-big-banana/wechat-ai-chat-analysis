@@ -12,6 +12,10 @@
 #import "JGPTAssistantPanel.h"
 #import "JGPTMessageMenu.h"
 #import "JGPTProbe.h"
+#import "JGPTAssistantVC.h"
+#import "JGPTAssistantStore.h"
+#import "JGPTWorkspaceStore.h"
+#import "JGPTAssistantOrganizer.h"
 
 // 只保留三条消息级 hook + 一条入口挂载定时器。
 // 不再 hook 任何 UIViewController 生命周期：与 WCFloatSplit 这类插件
@@ -35,6 +39,20 @@ static void XMRecordSessionMessage(id msgWrap, NSString *chat) {
         if (desc.length) entry[@"imageDesc"] = desc;
     }
     [[JGPTMemoryStore shared] logHistoryEntry:entry forChat:chat];
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"JGPTAssistantAutoOrganize"] && [wechat typeOf:msgWrap] == 1 && [JGPTAssistantStore.shared.authorizedChatIDs containsObject:chat]) {
+        NSDictionary *snapshot = [entry copy]; NSString *key = [chat copy];
+        static dispatch_queue_t queue; static dispatch_once_t once;
+        dispatch_once(&once, ^{ queue = dispatch_queue_create("jgpt.assistant.organize", DISPATCH_QUEUE_SERIAL); });
+        dispatch_async(queue, ^{
+            if (![NSUserDefaults.standardUserDefaults boolForKey:@"JGPTAssistantAutoOrganize"] || ![JGPTAssistantStore.shared.authorizedChatIDs containsObject:key]) return;
+            NSMutableDictionary *context = [snapshot mutableCopy];
+            NSArray *recent = [JGPTMemoryStore.shared recentHistoryFor:key limit:8];
+            NSUInteger pos = [recent indexOfObjectPassingTest:^BOOL(NSDictionary *entry, NSUInteger idx, BOOL *stop) { return [entry[@"messageKey"] isEqual:snapshot[@"messageKey"]]; }];
+            if (pos != NSNotFound && pos > 0) context[@"previousMessage"] = recent[pos-1];
+            [JGPTWorkspaceStore.shared recordAutomaticCandidate:context chat:key];
+            [JGPTAssistantOrganizer observeOutgoingMessage:snapshot chat:key];
+        });
+    }
     if ([wechat isImageMessage:msgWrap] && ![wechat isOutgoing:msgWrap]) [wechat rememberImageFrom:msgWrap chat:chat];
 }
 
@@ -335,6 +353,62 @@ static void XMInstallPluginRenameHook(void) {
     method_setImplementation(m, (IMP)hook_registerPlugin);
 }
 
+// 仅导航栏空白区域的三击；不接管控件和微信滚动。
+@interface JGPTQuickEntry : NSObject <UIGestureRecognizerDelegate>
+@property(nonatomic,weak) UIWindow *window;
+@property(nonatomic,strong) UITapGestureRecognizer *tap;
+@end
+@implementation JGPTQuickEntry
+- (void)attach {
+    UIWindow *window = UIApplication.sharedApplication.keyWindow;
+    if (!window || window == self.window) return;
+    [self.window removeGestureRecognizer:self.tap]; self.window = window;
+    self.tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(open:)];
+    self.tap.numberOfTapsRequired = 3; self.tap.numberOfTouchesRequired = 1;
+    self.tap.cancelsTouchesInView = NO; self.tap.delaysTouchesBegan = NO; self.tap.delaysTouchesEnded = NO;
+    self.tap.delegate = self; [window addGestureRecognizer:self.tap];
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+    if (![NSUserDefaults.standardUserDefaults boolForKey:@"JGPTAssistantQuickEntry"] || !JGPTConfig.shared.enabled) return NO;
+    UIView *v = touch.view;
+    if (![v isKindOfClass:UINavigationBar.class]) {
+        // UIKit 导航栏背景视图可以接收空白处点击；标题、按钮和自定义控件排除。
+        NSString *name = NSStringFromClass(v.class);
+        if (![name containsString:@"BarBackground"]) return NO;
+        while (v && ![v isKindOfClass:UINavigationBar.class]) v = v.superview;
+    }
+    return v != nil;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other { return YES; }
+- (void)open:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateRecognized || ![NSUserDefaults.standardUserDefaults boolForKey:@"JGPTAssistantQuickEntry"]) return;
+    UIViewController *top = self.window.rootViewController;
+    while (top) {
+        if (top.presentedViewController) { top = top.presentedViewController; continue; }
+        if ([top isKindOfClass:UINavigationController.class]) { top = [(UINavigationController *)top visibleViewController]; continue; }
+        if ([top isKindOfClass:UITabBarController.class]) { top = [(UITabBarController *)top selectedViewController]; continue; }
+        break;
+    }
+    if (!top || [top isKindOfClass:JGPTAssistantVC.class] || top.transitionCoordinator || top.presentedViewController) return;
+    JGPTAssistantVC *assistant = [JGPTAssistantVC new];
+    // 只在已知聊天页识别环境；首页、设置页绝不沿用上一次聊天。
+    for (NSString *name in @[@"BaseMsgContentViewController", @"NewChatViewController", @"ChatRoomViewController", @"SingleChatViewController", @"MsgContentViewController"]) {
+        Class cls = NSClassFromString(name);
+        if (cls && [top isKindOfClass:cls]) {
+            NSString *chat = [JGPTWeChat.shared chatIDFromController:top];
+            assistant.entryChatID = chat.length ? chat : @"__jgpt_unresolved_chat__";
+            break;
+        }
+    }
+    [top.navigationController pushViewController:assistant animated:YES];
+}
+@end
+static void XMQuickEntryInstall(void) {
+    static JGPTQuickEntry *entry;
+    if (entry) return; entry = [JGPTQuickEntry new]; [entry attach];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) { [entry attach]; }];
+}
+
 #pragma mark - 安装
 
 static void XMSwizzle(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
@@ -370,6 +444,7 @@ __attribute__((constructor)) static void XMInit(void) {
         // WCPluginsMgr 还没初始化时注册会白做，hook 也不该太早）
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             XMInstallHooks();
+            XMQuickEntryInstall();
             [JGPTChatCard install];
             [JGPTInlineCard install];
             [JGPTMessageMenu install];

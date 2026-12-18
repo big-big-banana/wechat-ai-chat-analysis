@@ -133,7 +133,7 @@ static NSArray *Search(NSArray *scope, NSString *query, NSArray *granted, NSStri
     double after = period.startDate.timeIntervalSince1970, before = period.endDate.timeIntervalSince1970;
     for (NSDictionary *event in RelatedEvents(granted, chatFilter)) {
         // 合并后的事件可能含多个会话的内容；单会话检索不带入范围之外的文字。
-        if (!VisibleEvent(event, scope)) continue;
+        if (!VisibleEvent(event, scope) || ![event[@"confirmed"] boolValue]) continue;
         if (period && !InRange(Number(event[@"occurredAt"]), after, before) && !InRange(Number(event[@"dueAt"]), after, before)) continue;
         BOOL matched = Contains(event[@"title"], query) || Contains(event[@"detail"], query);
         BOOL promiseEvent = [@[@"appointment", @"promise"] containsObject:event[@"category"]];
@@ -174,6 +174,49 @@ static NSArray *Search(NSArray *scope, NSString *query, NSArray *granted, NSStri
 
 @implementation JGPTWorkspaceService
 - (void)invalidateConsent { self.consent = nil; self.epoch++; }
+- (NSArray<NSDictionary *> *)assistantEvidenceForTools:(NSArray *)tools queries:(NSArray *)queries currentChat:(NSString *)currentChat scope:(NSArray *)scope {
+    NSMutableArray *hits = [NSMutableArray array]; NSMutableSet *seen = [NSMutableSet set];
+    void (^add)(NSDictionary *) = ^(NSDictionary *item) {
+        NSDictionary *ref = item[@"ref"]; NSString *chat = ref[@"chatID"] ?: @""; NSArray *sources = item[@"sourceChatIDs"] ?: (chat.length ? @[chat] : @[]);
+        if (!ref || !Text(item[@"text"], 600).length || [seen containsObject:ref] || [item[@"inferred"] boolValue] || ![[NSSet setWithArray:sources] isSubsetOfSet:[NSSet setWithArray:scope]]) return;
+        NSMutableDictionary *copy = [item mutableCopy]; copy[@"sourceChatIDs"] = sources; copy[@"text"] = Text(item[@"text"], 600); [hits addObject:copy]; [seen addObject:ref];
+    };
+    if ([tools containsObject:@"recent"]) {
+        NSArray *recentScope = [scope containsObject:currentChat ?: @""] ? @[currentChat] : scope;
+        NSMutableArray *recent = [NSMutableArray array];
+        for (NSString *chat in recentScope) for (NSDictionary *entry in [JGPTMemoryStore.shared recentHistoryFor:chat limit:recentScope.count == 1 ? 12 : 5]) [recent addObject:Message(entry,chat)];
+        [recent sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b){ return [b[@"at"] compare:a[@"at"]]; }];
+        for (NSDictionary *entry in [Slice(recent,0,12) reverseObjectEnumerator]) add(entry);
+        for (NSDictionary *item in Slice(Memories(recentScope, @{@"status":@"active"}),0,3)) add(item);
+    }
+    if ([tools containsObject:@"search"]) for (NSString *query in queries) {
+        for (NSDictionary *item in Slice(Search(scope,query,scope,currentChat),0,8)) {
+            NSDictionary *ref = item[@"ref"];
+            if ([ref[@"kind"] isEqual:@"event"]) { NSDictionary *event = [JGPTWorkspaceStore.shared event:ref[@"id"]]; if (event) { NSMutableOrderedSet *ids = [NSMutableOrderedSet orderedSet]; if (Text(event[@"chatID"],256).length) [ids addObject:event[@"chatID"]]; for (NSDictionary *r in event[@"references"]) if (Text(r[@"chatID"],256).length) [ids addObject:r[@"chatID"]]; NSMutableDictionary *row = [item mutableCopy]; row[@"sourceChatIDs"] = ids.array; add(row); } continue; }
+            add(item);
+            // 保留命中前后一条，避免脱离原来的话题和时间关系。
+            if ([ref[@"kind"] isEqual:@"message"] && hits.count < 25) {
+                NSArray *history = [JGPTMemoryStore.shared historyFor:ref[@"chatID"]]; NSUInteger index = [history indexOfObjectPassingTest:^BOOL(NSDictionary *entry, NSUInteger idx, BOOL *stop) { return [entry[@"messageKey"] isEqual:ref[@"id"]]; }];
+                if (index != NSNotFound) for (NSUInteger i = index ? index-1 : index; i < MIN(history.count,index+2); i++) add(Message(history[i],ref[@"chatID"]));
+            }
+        }
+        // 项目演变时保留匹配到的已替代事实，同时明确状态，不能把旧决定当现状。
+        for (NSDictionary *memory in Memories(scope,@{@"query":query})) {
+            if (hits.count >= 26) break;
+            if ([memory[@"status"] isEqual:@"superseded"] || [memory[@"status"] isEqual:@"expired"]) add(memory);
+        }
+    }
+    if ([tools containsObject:@"tasks"]) {
+        for (NSDictionary *event in Slice(Events(scope, !currentChat.length),0,30)) {
+            if (hits.count >= 28) break;
+            NSMutableOrderedSet *ids = [NSMutableOrderedSet orderedSet]; if (Text(event[@"chatID"],256).length) [ids addObject:event[@"chatID"]]; for (NSDictionary *r in event[@"references"]) if (Text(r[@"chatID"],256).length) [ids addObject:r[@"chatID"]];
+            NSMutableDictionary *row = [EventEvidence(event) mutableCopy]; row[@"sourceChatIDs"] = ids.array; row[@"status"] = event[@"status"] ?: @"open"; row[@"confirmed"] = event[@"confirmed"] ?: @NO;
+            row[@"text"] = [NSString stringWithFormat:@"%@；%@；%@", row[@"text"], [event[@"confirmed"] boolValue] ? @"已确认" : @"待确认", Number(event[@"dueAt"]) ? [NSString stringWithFormat:@"截止时间：%@", [NSDate dateWithTimeIntervalSince1970:Number(event[@"dueAt"])]] : @"截止时间未知"];
+            add(row);
+        }
+    }
+    return Slice(hits,0,28);
+}
 - (void)request:(NSString *)method parameters:(NSDictionary *)p reply:(JGPTWorkspaceReply)reply {
     NSArray *granted = Granted(), *scope = Eligible(p, granted);
     if (!scope) { reply(nil, @"该会话未授权"); return; }
@@ -302,6 +345,10 @@ static NSArray *Search(NSArray *scope, NSString *query, NSArray *granted, NSStri
     NSDictionary *old = legacy ? LegacyEvent([JGPTTodoStore.shared todo:oldID]) : [store event:identifier];
     if (identifier.length && !VisibleEvent(old, granted)) { reply(nil, @"事件不存在或来源已撤权"); return; }
     if ([method isEqual:@"workspace.detail"]) { reply(old ? @{@"item": old} : nil, @"事件不存在"); return; }
+    if ([method isEqual:@"workspace.eventUndo"]) {
+        BOOL ok = !legacy && old && [store undoAutomaticChange:identifier];
+        reply(ok ? @{} : nil, @"此自动变更不能撤销，可能已被手动编辑"); return;
+    }
     if ([method isEqual:@"workspace.eventDelete"]) {
         BOOL ok = legacy ? [JGPTTodoStore.shared deleteTodo:oldID] : [store deleteEvent:identifier];
         reply(ok ? @{} : nil, @"删除失败"); return;
@@ -449,7 +496,13 @@ static NSArray *Search(NSArray *scope, NSString *query, NSArray *granted, NSStri
             }
             NSString *answer = Text(object[@"answer"], 4200);
             if (!verified.count || !answer.length) { reply(@{@"answer": @"现有资料不足，未能给出带有效引用的回答。", @"items": @[]}, nil); return; }
-            reply(@{@"answer": answer, @"items": verified.array}, nil);
+            NSString *cid = Text(p[@"conversationId"], 120);
+            if ([p[@"saveConversation"] isEqual:@YES]) {
+                JGPTAssistantStore *store = JGPTAssistantStore.shared;
+                if (!cid.length) cid = [store createConversation];
+                if (![store appendMessage:@{@"role": @"user", @"content": plan[@"query"], @"contextChatIDs": plan[@"scope"]} toConversation:cid] || ![store appendMessage:@{@"role": @"assistant", @"content": answer, @"contextChatIDs": plan[@"scope"], @"references": verified.array} toConversation:cid]) { reply(nil, @"对话保存失败"); return; }
+            }
+            reply(@{@"answer": answer, @"items": verified.array, @"conversationId": cid ?: @""}, nil);
         });
     }];
 }

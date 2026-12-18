@@ -30,7 +30,7 @@ static NSUInteger const JGPTMaxSeenRequestIDs = 256;
 @implementation JGPTJSBridge
 
 + (NSArray<NSString *> *)supportedMethods {
-    return [@[@"diag", @"history.setAuthorizedChats", @"chat.list", @"chat.get", @"chat.delete"] arrayByAddingObjectsFromArray:@[@"workspace.catalog", @"workspace.home", @"workspace.thread", @"workspace.mark", @"workspace.detail", @"workspace.search", @"workspace.sync", @"workspace.events", @"workspace.extract", @"workspace.eventSave", @"workspace.eventDelete", @"workspace.eventMerge", @"workspace.memories", @"workspace.memorySave", @"workspace.memoryDelete", @"workspace.prepare", @"workspace.ask"]];
+    return [@[@"diag", @"history.setAuthorizedChats", @"chat.list", @"chat.get", @"chat.delete", @"chat.rename", @"chat.send", @"chat.regenerate", @"chat.permissions", @"chat.personalMemories", @"chat.memoryDelete"] arrayByAddingObjectsFromArray:@[@"workspace.catalog", @"workspace.home", @"workspace.thread", @"workspace.mark", @"workspace.detail", @"workspace.search", @"workspace.sync", @"workspace.events", @"workspace.extract", @"workspace.eventSave", @"workspace.eventDelete", @"workspace.eventMerge", @"workspace.eventUndo", @"workspace.memories", @"workspace.memorySave", @"workspace.memoryDelete", @"workspace.prepare", @"workspace.ask"]];
 }
 
 + (NSDictionary *)diagPayload {

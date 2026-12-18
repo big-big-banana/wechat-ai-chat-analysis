@@ -49,7 +49,7 @@ static NSData *JGPTDecodeLines(const char *const *source) {
     return [script stringByReplacingOccurrencesOfString:@"__JGPT_CSS_JSON__" withString:cssLiteral];
 }
 
-+ (NSString *)h5Version { return @"h5.4.0"; }
++ (NSString *)h5Version { return @"h5.6.0"; }
 
 + (NSUInteger)h5ByteLength {
     return JGPTDecodeLines(kJGPTHtmlLines).length

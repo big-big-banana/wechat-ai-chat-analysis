@@ -10,7 +10,7 @@ done
 xcrun clang -fobjc-arc -framework Foundation -Itests/shim -ISources -ISources/search -ISources/time -ISources/web \
   "$test_dir/JGPTMemoryStore.m" "$test_dir/JGPTMemoryResolver.m" Sources/JGPTModels.m Sources/JGPTContextBuilder.m \
   Sources/JGPTContextPackage.m Sources/search/JGPTSearchIndex.m Sources/search/JGPTQueryUnderstanding.m \
-  Sources/time/JGPTTimeSemantics.m Sources/web/JGPTAssistantStore.m Sources/web/JGPTWorkspaceStore.m tests/shim/JGPTConfig.m \
+  Sources/time/JGPTTimeSemantics.m Sources/web/JGPTAssistantStore.m Sources/web/JGPTAssistantIntelligence.m Sources/web/JGPTWorkspaceStore.m tests/shim/JGPTConfig.m \
   tests/JGPTAuditRegressionTests.m -o "$test_dir/regressions"
 "$test_dir/regressions" "$test_dir"
 

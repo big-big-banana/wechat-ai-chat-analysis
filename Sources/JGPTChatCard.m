@@ -3,6 +3,8 @@
 #import "JGPTCommon.h"
 #import "JGPTWeChat.h"
 #import "JGPTAssistantPanel.h"
+#import "JGPTAssistantVC.h"
+#import "JGPTAssistantStore.h"
 #import "JGPTEngine.h"
 #import "JGPTModels.h"
 #import "JGPTMemoryStore.h"
@@ -750,7 +752,72 @@ static void XMInstallChatLifecycleHooks(void) {
     }
 }
 
+// 用当前导航项的原生右侧按钮数组，保留微信原有菜单及其他插件按钮。
+static __weak UIViewController *XMQuickAssistantOwner;
+static __weak UINavigationItem *XMQuickAssistantItem;
+static UIBarButtonItem *XMQuickAssistantButton;
+static BOOL XMQuickAssistantHome(UIViewController *vc) {
+    return vc && ([@[@"NewMainFrameViewController", @"MainFrameViewController"] containsObject:NSStringFromClass(vc.class)] || [vc isKindOfClass:NSClassFromString(@"NewMainFrameViewController")]);
+}
+static UIViewController *XMHomeController(void) {
+    UIViewController *leaf = XMFrontLeafForWindow(UIApplication.sharedApplication.keyWindow);
+    for (UIViewController *vc = leaf; vc; vc = vc.parentViewController) {
+        if (XMQuickAssistantHome(vc) && vc.navigationController.topViewController == vc && !XMHasPresentedAbove(vc)) return vc;
+    }
+    return nil;
+}
+
+static void XMRemoveQuickAssistantButton(void) {
+    UINavigationItem *item = XMQuickAssistantItem;
+    if (item && XMQuickAssistantButton) {
+        NSMutableArray<UIBarButtonItem *> *buttons = [item.rightBarButtonItems mutableCopy];
+        if ([buttons containsObject:XMQuickAssistantButton]) {
+            [buttons removeObjectIdenticalTo:XMQuickAssistantButton];
+            item.rightBarButtonItems = buttons.count ? buttons : nil;
+        }
+    }
+    XMQuickAssistantOwner = nil;
+    XMQuickAssistantItem = nil;
+}
+
 @implementation JGPTChatCard
+
++ (void)openQuickAssistant:(UIBarButtonItem *)sender {
+    UIViewController *vc = XMQuickAssistantOwner;
+    UINavigationController *nav = vc.navigationController;
+    if (sender != XMQuickAssistantButton || !JGPTConfig.shared.enabled || !vc ||
+        !nav || nav.topViewController != vc || vc.transitionCoordinator ||
+        !(XMQuickAssistantHome(vc) ? XMHomeController() == vc : XMChatIsFront(vc)) || XMHasBlockingModal() || XMHasForeignFrontPage()) return;
+    // 仅从当前控制器读取会话；不能回落到上一次聊天。
+    NSString *chat = [JGPTWeChat.shared chatIDFromController:vc];
+    JGPTAssistantVC *assistant = [JGPTAssistantVC new];
+    if (!XMQuickAssistantHome(vc)) assistant.entryChatID = chat.length ? chat : @"__jgpt_unresolved_chat__";
+    [nav pushViewController:assistant animated:YES];
+}
+
++ (void)ensureQuickAssistantOn:(UIViewController *)vc {
+    UINavigationController *nav = vc.navigationController;
+    if (!JGPTConfig.shared.enabled || !nav || nav.topViewController != vc ||
+        nav.navigationBarHidden || !(XMQuickAssistantHome(vc) ? XMHomeController() == vc : XMChatIsFront(vc))) {
+        XMRemoveQuickAssistantButton();
+        return;
+    }
+    UINavigationItem *item = vc.navigationItem;
+    if (XMQuickAssistantItem != item || XMQuickAssistantOwner != vc) XMRemoveQuickAssistantButton();
+    if (!XMQuickAssistantButton) {
+        XMQuickAssistantButton = [[UIBarButtonItem alloc] initWithTitle:@"AI"
+            style:UIBarButtonItemStylePlain target:self action:@selector(openQuickAssistant:)];
+        XMQuickAssistantButton.accessibilityLabel = @"打开 AI 助手";
+        XMQuickAssistantButton.accessibilityIdentifier = @"jgpt.chat.quick-assistant";
+    }
+    XMQuickAssistantOwner = vc;
+    XMQuickAssistantItem = item;
+    NSMutableArray<UIBarButtonItem *> *buttons = [item.rightBarButtonItems mutableCopy] ?: [NSMutableArray array];
+    if ([buttons containsObject:XMQuickAssistantButton]) return;
+    // UIKit 右侧按钮从右向左排列，原来的最右侧菜单必须留在原位。
+    [buttons insertObject:XMQuickAssistantButton atIndex:MIN((NSUInteger)1, buttons.count)];
+    item.rightBarButtonItems = buttons;
+}
 
 + (void)install {
     static dispatch_once_t once;
@@ -769,6 +836,11 @@ static void XMInstallChatLifecycleHooks(void) {
 }
 
 + (void)hideAllBars {
+    XMRemoveQuickAssistantButton();
+    [self hideLegacyBars];
+}
+
++ (void)hideLegacyBars {
     @synchronized (XMEntryBars()) {
         for (XMChatEntryBar *bar in [XMEntryBars() allObjects]) {
             bar.hidden = YES;
@@ -826,7 +898,9 @@ static void XMInstallChatLifecycleHooks(void) {
         NSString *chat = nil;
         UIViewController *chatVC = XMFindChatController(&chat);
         if (!chatVC) {
-            [self hideAllBars];
+            [self hideLegacyBars];
+            UIViewController *home = XMHomeController();
+            if (home) [self ensureQuickAssistantOn:home]; else XMRemoveQuickAssistantButton();
             [[JGPTAssistantPanel sharedPanel] detachNavBarButton];
             return;
         }
@@ -834,8 +908,15 @@ static void XMInstallChatLifecycleHooks(void) {
         [self installTripleTapOn:chatVC];
 
         JGPTConfig *c = [JGPTConfig shared];
-        if (!XMIsChatClass(NSStringFromClass([chatVC class])) || !c.uiVisible || !XMChatIsFront(chatVC)) {
+        if (!XMIsChatClass(NSStringFromClass([chatVC class])) || !XMChatIsFront(chatVC)) {
             [self hideAllBars];
+            [[JGPTAssistantPanel sharedPanel] detachNavBarButton];
+            return;
+        }
+
+        [self ensureQuickAssistantOn:chatVC];
+        if (!c.uiVisible) {
+            [self hideLegacyBars];
             [[JGPTAssistantPanel sharedPanel] detachNavBarButton];
             return;
         }
@@ -879,6 +960,7 @@ static void XMInstallChatLifecycleHooks(void) {
     if (!XMIsChatClass(NSStringFromClass([vc class]))) return;
     if (![JGPTConfig shared].uiVisible) return;
     if (!XMChatIsFront(vc)) return;
+    [self ensureQuickAssistantOn:vc];
     XMChatEntryBar *bar = [self ensureBarOn:vc chat:chat ?: @""];
     bar.hidden = NO;
     [bar layoutInHost];
@@ -956,6 +1038,7 @@ static void XMInstallChatLifecycleHooks(void) {
     objc_setAssociatedObject(vc, kXMChatPageKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [self installTripleTapOn:vc];
     JGPTConfig *c = [JGPTConfig shared];
+    if (XMChatIsFront(vc)) [self ensureQuickAssistantOn:vc];
     if (!c.uiVisible || !XMChatIsFront(vc)) {
         XMChatEntryBar *old = objc_getAssociatedObject(vc, kXMEntryBarKey);
         old.hidden = YES;

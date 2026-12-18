@@ -6,4 +6,5 @@
 //  - 只开放 diag 一个测试方法（方法白名单在 JGPTJSBridge 里维护）
 //  - 页面销毁时清理 ScriptMessageHandler 与 webView 资源
 @interface JGPTAssistantVC : UIViewController
+@property (nonatomic, copy) NSString *entryChatID;
 @end

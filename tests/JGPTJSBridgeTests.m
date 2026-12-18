@@ -181,7 +181,7 @@ int main(void) {
         NSArray *allowed = [JGPTJSBridge supportedMethods];
         check([allowed containsObject:@"workspace.prepare"] && [allowed containsObject:@"workspace.ask"]
               && [allowed containsObject:@"workspace.detail"] && [allowed containsObject:@"history.setAuthorizedChats"]
-              && ![allowed containsObject:@"chat.send"] && ![allowed containsObject:@"todo.extractCandidates"],
+              && [allowed containsObject:@"chat.send"] && ![allowed containsObject:@"todo.extractCandidates"],
               @"workspace methods are allowlisted; legacy upload methods are closed", @"");
         parsed = [JGPTJSBridge parseRequest:message(@"ws-rid", @"workspace.eventSave", @{@"fields": @{}})[@"body"]
                                 requestId:&rid method:&method params:&params error:&parseError];

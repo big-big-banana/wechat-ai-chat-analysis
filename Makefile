@@ -54,6 +54,8 @@ WeChatAIAnalysis_FILES = \
 	Sources/search/JGPTSearchIndex.m \
 	Sources/web/JGPTAssistantVC.m \
 	Sources/web/JGPTAssistantService.m \
+	Sources/web/JGPTAssistantIntelligence.m \
+	Sources/web/JGPTAssistantOrganizer.m \
 	Sources/web/JGPTWorkspaceService.m \
 	Sources/web/JGPTWorkspaceStore.m \
 	Sources/web/JGPTAssistantStore.m \

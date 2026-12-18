@@ -93,7 +93,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
         case XMSectionBehavior: return 11;  // 10 行行为开关 + 1 行图片存档
         case XMSectionMemory: return 3;
         case XMSectionHistory: return 2;
-        case XMSectionAssistant: return 1;
+        case XMSectionAssistant: return 3;
         case XMSectionUsage: return 3;
         default: return 1;
     }
@@ -241,7 +241,9 @@ typedef NS_ENUM(NSInteger, XMSection) {
         return [self cellWithTitle:@"拉取本机微信历史" detail:@"按会话双游标翻页，只导你指定的会话" accessory:UITableViewCellAccessoryDisclosureIndicator];
     }
     if (s == XMSectionAssistant) {
-        return [self cellWithTitle:@"🤖 AI 助手（H5）" detail:@"最小集成页 · WKWebView + JSBridge（diag）" accessory:UITableViewCellAccessoryDisclosureIndicator];
+        if (r == 1) return [self switchCell:@"导航栏空白处三击进入" on:[NSUserDefaults.standardUserDefaults boolForKey:@"JGPTAssistantQuickEntry"] tag:301];
+        if (r == 2) return [self switchCell:@"自动整理任务与承诺" on:[NSUserDefaults.standardUserDefaults boolForKey:@"JGPTAssistantAutoOrganize"] tag:302];
+        return [self cellWithTitle:@"AI 助手" detail:@"打开对话" accessory:UITableViewCellAccessoryDisclosureIndicator];
     }
     if (s == XMSectionUsage) {
         NSArray *lanes = @[@"chat", @"image", @"video"];
@@ -251,7 +253,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
                             detail:[NSString stringWithFormat:@"今日 %@ / 累计 %@", u[@"today"], u[@"total"]]
                          accessory:UITableViewCellAccessoryNone];
     }
-    return [self cellWithTitle:@"关于" detail:@"版本 2.14.0" accessory:UITableViewCellAccessoryDisclosureIndicator];
+    return [self cellWithTitle:@"关于" detail:@"版本 3.1.2" accessory:UITableViewCellAccessoryDisclosureIndicator];
 }
 
 - (void)switchChanged:(UISwitch *)sw {
@@ -267,6 +269,8 @@ typedef NS_ENUM(NSInteger, XMSection) {
         case 206: c.autoReplyEnabled = sw.isOn; break;
         case 207: c.includeOwnRepliesInContext = sw.isOn; break;
         case 208: c.imageArchiveEnabled = sw.isOn; break;
+        case 301: [NSUserDefaults.standardUserDefaults setBool:sw.isOn forKey:@"JGPTAssistantQuickEntry"]; break;
+        case 302: [NSUserDefaults.standardUserDefaults setBool:sw.isOn forKey:@"JGPTAssistantAutoOrganize"]; break;
         default: break;
     }
     [c synchronize];
@@ -342,7 +346,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
         }
     } else if (s == XMSectionAssistant) {
         // H5.2-B：AI 助手（H5 最小集成页）——WKWebView + 受控 JSBridge（diag 白名单）
-        [self.navigationController pushViewController:[[JGPTAssistantVC alloc] init] animated:YES];
+        if (r == 0) [self.navigationController pushViewController:[[JGPTAssistantVC alloc] init] animated:YES];
     } else if (s == XMSectionBehavior) {
         if (r == 4) {
             [self.navigationController pushViewController:[[JGPTToneVC alloc] init] animated:YES];

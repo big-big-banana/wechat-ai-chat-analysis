@@ -82,6 +82,7 @@
     };
     [bridge install];
     JGPTAssistantService *service = [[JGPTAssistantService alloc] initWithBridge:bridge];
+    service.entryChatID = self.entryChatID;
     bridge.requestHandler = ^(NSString *requestId, NSString *method, NSDictionary *params) { [service handleRequest:requestId method:method params:params]; };
     bridge.cancelHandler = ^(NSString *requestId) { [service cancelRequest:requestId]; };
     self.assistantService = service;

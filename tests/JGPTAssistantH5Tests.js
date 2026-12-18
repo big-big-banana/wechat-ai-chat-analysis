@@ -1,4 +1,4 @@
-/* 真实浏览器 + 合成数据 Bridge；不会连接微信或模型。 */
+/* 高级管理组件回归：合成 Bridge，将测试入口切回旧导航；生产入口由 JGPTAIChatH5Tests.js 检查。字段与行为仍使用当前页面代码。 */
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -6,7 +6,7 @@ const path = require('node:path');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const dir = path.resolve(__dirname, '../Sources/web/h5');
 const html = fs.readFileSync(path.join(dir, 'index.html'), 'utf8');
-const js = fs.readFileSync(path.join(dir, 'assistant.js'), 'utf8').replace('__JGPT_CSS_JSON__', () => JSON.stringify(fs.readFileSync(path.join(dir, 'assistant.css'), 'utf8')));
+const js = fs.readFileSync(path.join(dir, 'assistant.js'), 'utf8').replace('route:"conversation"','route:"home"').replace('primaryNav.replaceChildren(button("返回 AI 助手",()=>go("conversation"),"nav-item","arrow"));','').replace('__JGPT_CSS_JSON__', () => JSON.stringify(fs.readFileSync(path.join(dir, 'assistant.css'), 'utf8')));
 const boot = () => {
   const now = Math.floor(Date.now()/1000), today = new Date(); today.setHours(0,0,0,0);
   const chats = [{id:'synthetic-a',name:'林舟（测试）',group:false},{id:'synthetic@chatroom',name:'远山项目组（测试）',group:true},{id:'ungranted',name:'未授权联系人',group:false}];
@@ -26,6 +26,7 @@ const boot = () => {
     if (p.chatID && !granted.includes(p.chatID)) throw Error('该会话未授权');
     switch (method) {
       case 'workspace.catalog': return {chats:chats.filter(c=>c.name.includes(p.query||'')).map(c=>({...c,authorized:granted.includes(c.id)})),granted:chats.filter(c=>granted.includes(c.id)),more:false};
+      case 'chat.permissions': return {externalChatIDs:[],endpoint:'model.example.invalid'};
       case 'history.setAuthorizedChats': granted=[...p.chatIDs];token=null;return {};
       case 'workspace.home': { const e=eventList({}).filter(x=>x.status==='open'); return {todayCount:granted.length,openCount:e.length,upcomingCount:e.length,lastMessageAt:granted.length?now:0,chats:chats.filter(c=>granted.includes(c.id)).map(c=>({...c,count:1,summary:c.group?group.text:message.text})),events:e,upcoming:e,memories:memoryList({})}; }
       case 'workspace.thread': return {chat:chats.find(c=>c.id===p.chatID),messages:[p.chatID===a?message:group],events:eventList(p),memories:memoryList(p),summary:'本机会话摘要：双方正在准备远山方案。',more:false};

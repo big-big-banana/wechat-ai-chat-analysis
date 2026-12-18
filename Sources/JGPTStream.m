@@ -145,6 +145,9 @@
     return s;
 }
 
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler([self.lane hasPrefix:@"assistant_h5"] ? nil : request);
+}
 - (void)cancel {
     [self.task cancel];
     [self.session invalidateAndCancel];
@@ -158,21 +161,27 @@
     // 服务端不支持 stream 时会直接返回一整段 JSON（没有 data: 行）。
     // 这种情况把整包正文当成 accumulated 交回去，解析逻辑照常可用。
     // 有的网关 Content-Type 写着 event-stream 却回整包 JSON，所以不再看 isSSE。
-    if (!self.accumulated.length && self.rawBody.length) {
+    if (!err && !self.accumulated.length && self.rawBody.length) {
         NSString *whole = [[NSString alloc] initWithData:self.rawBody encoding:NSUTF8StringEncoding];
         NSDictionary *json = whole.length ? [NSJSONSerialization JSONObjectWithData:self.rawBody options:0 error:nil] : nil;
         if (![json isKindOfClass:[NSDictionary class]]) json = [JGPTClient parseJSONLoose:whole];
         // content / reasoning_content / text 都要看，不然推理模型会被当成空回复
-        NSString *content = [JGPTClient extractMessageContent:json];
+        NSString *content = nil;
+        if ([self.lane hasPrefix:@"assistant_h5"]) {
+            NSArray *choices = [json[@"choices"] isKindOfClass:NSArray.class] ? json[@"choices"] : @[];
+            NSDictionary *choice = [choices.firstObject isKindOfClass:NSDictionary.class] ? choices.firstObject : @{};
+            NSDictionary *message = [choice[@"message"] isKindOfClass:NSDictionary.class] ? choice[@"message"] : @{};
+            content = [message[@"content"] isKindOfClass:NSString.class] ? message[@"content"] : nil;
+        } else content = [JGPTClient extractMessageContent:json];
         // 只有确定不是 SSE 才把裸正文当内容（SSE 的原始行里混着 data: 前缀，不能直接用）
-        if (!content.length && !self.isSSE) content = whole;
+        if (!content.length && !self.isSSE && ![self.lane hasPrefix:@"assistant_h5"]) content = whole;
         if (content.length) {
             [self.accumulated appendString:content];
             if (self.onDelta) self.onDelta(content, content);
         }
     }
     // 正文一直是空、只有思考草稿：把草稿交回去，至少能解析。
-    if (!self.accumulated.length && self.reasoning.length) {
+    if (!err && !self.accumulated.length && self.reasoning.length && ![self.lane hasPrefix:@"assistant_h5"]) {
         [self.accumulated appendString:self.reasoning];
         if (self.onDelta) self.onDelta([self.reasoning copy], [self.accumulated copy]);
     }
@@ -186,7 +195,7 @@ didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSe
     NSInteger code = [(NSHTTPURLResponse *)response statusCode];
     NSString *ctype = [(NSHTTPURLResponse *)response valueForHTTPHeaderField:@"Content-Type"];
     self.isSSE = [ctype.lowercaseString containsString:@"event-stream"];
-    if (code >= 400) {
+    if (code >= ([self.lane hasPrefix:@"assistant_h5"] ? 300 : 400)) {
         completionHandler(NSURLSessionResponseCancel);
         NSError *e = [NSError errorWithDomain:@"微信 AI 会话分析" code:code
                                      userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"HTTP %ld", (long)code]}];
