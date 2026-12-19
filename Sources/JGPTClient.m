@@ -99,7 +99,9 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
                           NSData *body,
                           NSString *lane,
                           JGPTClient *client,
+                          JGPTRequestGuard guard,
                           JGPTCompletion completion) {
+    if (guard && !guard()) { if (completion) completion(nil, nil, [NSError errorWithDomain:@"JGPTAuthorization" code:1 userInfo:@{NSLocalizedDescriptionKey:@"微信资料未授权或授权已变更"}]); return; }
     if (idx >= keys.count) {
         if (completion) completion(nil, nil,
             [NSError errorWithDomain:@"微信 AI 会话分析" code:-1
@@ -110,9 +112,10 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
     NSMutableURLRequest *req = [client requestFor:url key:key];
     req.HTTPBody = body;
     JGPTConfig *c = [JGPTConfig shared];
-    BOOL workspace = [lane isEqualToString:@"assistant_workspace"];
+    BOOL workspace = guard != nil || [lane isEqualToString:@"assistant_workspace"];
     NSURLSession *session = workspace ? [client workspaceSession] : [client session];
     [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (guard && !guard()) { if (completion) completion(nil, nil, [NSError errorWithDomain:@"JGPTAuthorization" code:1 userInfo:@{NSLocalizedDescriptionKey:@"微信资料授权已变更"}]); return; }
         NSString *raw = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
         id decoded = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         NSDictionary *json = [decoded isKindOfClass:NSDictionary.class] ? decoded : [JGPTClient parseJSONLoose:raw];
@@ -124,7 +127,7 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
                 if (idx + 1 < keys.count) {
                     // 换下一把 key 再试
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        XMPostKeyPool(keys, idx + 1, url, body, lane, client, completion);
+                        XMPostKeyPool(keys, idx + 1, url, body, lane, client, guard, completion);
                     });
                     return;
                 }
@@ -144,6 +147,7 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
 - (void)postBody:(NSData *)body
       toEndpoint:(NSString *)url
          laneName:(NSString *)lane
+            guard:(JGPTRequestGuard)guard
        completion:(JGPTCompletion)completion {
     JGPTConfig *c = [JGPTConfig shared];
     NSMutableArray *keys = [NSMutableArray arrayWithArray:[c apiKeyPool]];
@@ -154,7 +158,7 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
                     userInfo:@{NSLocalizedDescriptionKey:@"接口地址为空"}]);
         return;
     }
-    XMPostKeyPool(keys, 0, url, body, lane ?: @"chat", self, completion);
+    XMPostKeyPool(keys, 0, url, body, lane ?: @"chat", self, guard, completion);
 }
 
 - (NSURLSession *)session {
@@ -247,6 +251,12 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
            temperature:(double)temperature
              maxTokens:(NSInteger)maxTokens
             completion:(JGPTCompletion)completion {
+    [self chatWithSystem:system user:user laneName:lane temperature:temperature maxTokens:maxTokens guard:nil completion:completion];
+}
+
+- (void)chatWithSystem:(NSString *)system user:(NSString *)user laneName:(NSString *)lane
+           temperature:(double)temperature maxTokens:(NSInteger)maxTokens
+                 guard:(JGPTRequestGuard)guard completion:(JGPTCompletion)completion {
     NSString *url = [self endpoint:@"/chat/completions"];
     if (!url.length) {
         if (completion) completion(nil, nil, [NSError errorWithDomain:@"微信 AI 会话分析" code:1
@@ -268,7 +278,7 @@ static void XMPostKeyPool(NSMutableArray<NSString *> *keys,
 
     NSData *bodyData = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
     // 多 Key 轮换：第一个 key 401/403 时自动换下一个
-    [self postBody:bodyData toEndpoint:url laneName:lane completion:completion];
+    [self postBody:bodyData toEndpoint:url laneName:lane guard:guard completion:completion];
 }
 
 #pragma mark - 画图

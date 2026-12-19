@@ -1,5 +1,9 @@
 #import "JGPTMemoryStore.h"
 #import "JGPTCommon.h"
+#import <CommonCrypto/CommonDigest.h>
+#if TARGET_OS_IPHONE
+#import "JGPTWeChat.h"
+#endif
 
 static NSString * const kMemoryFile = @"memory.json";
 static NSString * const kHistoryFile = @"history.json";
@@ -14,6 +18,7 @@ static NSString * const kMemoryItemsFile = @"memory_items.json";
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSDictionary *> *> *memoryItems;
 @property (nonatomic, strong) NSRecursiveLock *lock;
 @property (nonatomic, strong) NSMutableSet<NSString *> *unreadableFiles;
+- (NSDictionary *)storedRowForID:(NSString *)memoryId;
 @end
 
 @implementation JGPTMemoryStore
@@ -143,7 +148,7 @@ static NSString * const kMemoryItemsFile = @"memory_items.json";
     [self.lock lock];
     NSMutableArray *out = [NSMutableArray array];
     NSMutableSet *keys = [NSMutableSet setWithArray:self.memory.allKeys];
-    for (NSString *key in self.memoryItems) if ([self.memoryItems[key] count]) [keys addObject:key];
+    for (NSString *key in self.memoryItems) if ([self decodeItems:self.memoryItems[key] for:key].count) [keys addObject:key];
     for (NSString *key in keys) {
         JGPTMemoryNote *n = [JGPTMemoryNote noteWithDictionary:self.memory[key] ?: @{}];
         if (!n.wxid.length) n.wxid = key;
@@ -158,14 +163,64 @@ static NSString * const kMemoryItemsFile = @"memory_items.json";
 #pragma mark - history
 
 - (NSArray<NSDictionary *> *)historyFor:(NSString *)wxid {
+#if TARGET_OS_IPHONE
+    return [self historyFor:wxid account:[JGPTWeChat.shared selfWxid] includeUnbound:YES];
+#else
     if (!wxid.length) return @[];
-    [self.lock lock];
-    NSArray *a = self.history[wxid] ?: @[];
-    [self.lock unlock];
-    return a;
+    [self.lock lock]; NSArray *a = self.history[wxid] ?: @[]; [self.lock unlock]; return a;
+#endif
+}
+
+- (NSArray<NSDictionary *> *)historyFor:(NSString *)wxid account:(NSString *)account includeUnbound:(BOOL)includeUnbound {
+    if (!wxid.length) return @[];
+    [self.lock lock]; NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *row in self.history[wxid] ?: @[]) {
+        NSString *owner = JGPTString(row[@"accountID"]);
+        if ((account.length && [owner isEqual:account]) || (!owner.length && includeUnbound)) [out addObject:row];
+    }
+    [self.lock unlock]; return out;
+}
+
+- (BOOL)historyHasUnverifiedAccountForChat:(NSString *)wxid account:(NSString *)account {
+    if (!account.length || !wxid.length) return YES;
+    [self.lock lock]; BOOL unverified = NO;
+    for (NSDictionary *row in self.history[wxid] ?: @[]) if (![JGPTString(row[@"accountID"]) isEqual:account]) { unverified = YES; break; }
+    [self.lock unlock]; return unverified;
 }
 
 // 完整历史（不做窗口裁剪），供「长期记忆提取」「完整分析」这类任务用
++ (NSString *)extractionIdentityForEntry:(NSDictionary *)entry {
+    NSString *key=JGPTString(entry[@"messageKey"]), *account=JGPTString(entry[@"accountID"]);
+    if (!key.length || !account.length) return nil;
+    NSMutableDictionary *source=[NSMutableDictionary dictionary];
+    for (NSString *field in @[@"messageKey",@"accountID",@"senderID",@"directionVerified",@"role",@"timestamp",@"content"]) if (entry[field]) source[field]=entry[field];
+    NSData *data=[NSJSONSerialization dataWithJSONObject:source options:NSJSONWritingSortedKeys error:nil];
+    if (!data || data.length>UINT32_MAX) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(data.bytes,(CC_LONG)data.length,digest);
+    NSMutableString *hex=[NSMutableString stringWithCapacity:64];
+    for (NSUInteger i=0;i<CC_SHA256_DIGEST_LENGTH;i++) [hex appendFormat:@"%02x",digest[i]];
+    return hex;
+}
++ (NSDictionary *)nextExtractionBatch:(NSArray<NSDictionary *> *)history processed:(NSSet<NSString *> *)processed maxMessages:(NSUInteger)maxMessages characterBudget:(NSUInteger)budget {
+    NSMutableArray *entries=[NSMutableArray array], *identities=[NSMutableArray array];
+    NSMutableSet *seenKeys=[NSMutableSet set]; NSUInteger used=0;
+    // 先校验全局标识唯一，避免分批后把冲突的 ID 当成两个可靠来源。
+    for (NSDictionary *entry in history) {
+        NSString *key=JGPTString(entry[@"messageKey"]);
+        if (!key.length || [seenKeys containsObject:key]) return nil;
+        [seenKeys addObject:key];
+    }
+    for (NSDictionary *entry in history) {
+        NSString *identity=[self extractionIdentityForEntry:entry]; if (!identity) return nil;
+        if ([processed containsObject:identity]) continue;
+        NSUInteger cost=JGPTString(entry[@"content"]).length+256;
+        if (cost>budget && !entries.count) return nil; // 不截断或跳过超长证据
+        if (entries.count>=maxMessages || cost>budget-used) break;
+        [entries addObject:entry]; [identities addObject:identity]; used+=cost;
+    }
+    return @{ @"entries":entries, @"identities":identities };
+}
+
 - (NSArray<NSDictionary *> *)fullHistoryFor:(NSString *)wxid {
     return [self historyFor:wxid];
 }
@@ -189,29 +244,30 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
     }];
 }
 
+// 只凭稳定标识合并；不使用相同正文、角色或时间猜测同一消息。
+static NSSet *XMHistoryKeys(NSDictionary *entry) {
+    NSMutableSet *keys = [NSMutableSet set];
+    NSString *key = JGPTString(entry[@"messageKey"]);
+    if (key.length) [keys addObject:key];
+    if ([entry[@"messageAliases"] isKindOfClass:NSArray.class]) {
+        for (id alias in entry[@"messageAliases"]) if ([alias isKindOfClass:NSString.class] && [alias length]) [keys addObject:alias];
+    }
+    return keys;
+}
+
+static BOOL XMHistoryCompatible(NSDictionary *a, NSDictionary *b) {
+    NSString *accountA = JGPTString(a[@"accountID"]), *accountB = JGPTString(b[@"accountID"]);
+    if (![(accountA ?: @"") isEqualToString:(accountB ?: @"")]) return NO;
+    for (NSString *field in @[@"senderID", @"receiverID", @"content", @"serverMessageID", @"localMessageID"]) {
+        NSString *x = JGPTString(a[field]), *y = JGPTString(b[field]);
+        if (x.length && y.length && ![x isEqual:y]) return NO;
+    }
+    double x = JGPTDouble(a[@"timestamp"]), y = JGPTDouble(b[@"timestamp"]);
+    return !(x > 0 && y > 0 && x != y);
+}
+
 - (void)appendHistory:(NSArray<NSDictionary *> *)messages for:(NSString *)wxid {
-    if (!wxid.length || !messages.count) return;
-    [self.lock lock];
-    NSArray *previous = self.history[wxid];
-    NSMutableArray *cur = [previous mutableCopy] ?: [NSMutableArray array];
-    NSMutableSet *seenKeys = [NSMutableSet set];
-    for (NSDictionary *entry in cur) {
-        NSString *key = JGPTString(entry[@"messageKey"]);
-        if (key.length) [seenKeys addObject:key];
-    }
-    for (NSDictionary *entry in messages) {
-        NSString *key = JGPTString(entry[@"messageKey"]);
-        if (key.length) {
-            if ([seenKeys containsObject:key]) continue;
-            [seenKeys addObject:key];
-        } else if ([cur.lastObject[@"role"] isEqual:entry[@"role"]] && [cur.lastObject[@"content"] isEqual:entry[@"content"]]) continue;
-        [cur addObject:entry];
-    }
-    if (cur.count != previous.count) {
-        self.history[wxid] = XMOrderedHistory(cur);
-        if (![self persistHistory]) self.history[wxid] = previous;
-    }
-    [self.lock unlock];
+    [self insertHistoryEntries:messages for:wxid];
 }
 
 // 带消息 ID 的版本：长期记忆要做「来源消息追溯」，必须知道每条历史记录的 messageKey；
@@ -272,59 +328,62 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
 - (NSInteger)insertHistoryEntries:(NSArray<NSDictionary *> *)entries for:(NSString *)wxid {
     if (!wxid.length || !entries.count) return 0;
     [self.lock lock];
-    NSMutableArray *cur = [self.history[wxid] mutableCopy] ?: [NSMutableArray array];
-    NSMutableSet<NSString *> *seenKeys = [NSMutableSet set];
-    for (NSDictionary *existing in cur) {
-        NSString *ek = JGPTString(existing[@"messageKey"]);
-        if (ek.length) [seenKeys addObject:ek];
-    }
-
-    // 入参内去重（同一批里同一条消息可能出现两次）
-    NSMutableArray *fresh = [NSMutableArray array];
-    NSMutableSet *seenInBatch = [NSMutableSet set];
-    for (NSDictionary *e in entries) {
-        if (![e isKindOfClass:[NSDictionary class]]) continue;
-        NSString *mk = JGPTString(e[@"messageKey"]);
-        if (mk.length) {
-            if ([seenKeys containsObject:mk] || [seenInBatch containsObject:mk]) continue;
-            [seenInBatch addObject:mk];
-        }
-        [fresh addObject:e];
-    }
-    if (!fresh.count) { [self.lock unlock]; return 0; }
-
-    // 入参按 timestamp 升序（无时间戳的排最后，稳定排序保持原相对顺序）
-    NSArray *sorted = [fresh sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        double ta = JGPTDouble(a[@"timestamp"]);
-        double tb = JGPTDouble(b[@"timestamp"]);
-        if (ta == 0 && tb == 0) return NSOrderedSame;
-        if (ta == 0) return NSOrderedDescending;
-        if (tb == 0) return NSOrderedAscending;
-        return ta < tb ? NSOrderedAscending : (ta > tb ? NSOrderedDescending : NSOrderedSame);
-    }];
-    for (NSDictionary *e in sorted) {
-        if (JGPTString(e[@"messageKey"]).length) [seenKeys addObject:JGPTString(e[@"messageKey"])];
-        [cur addObject:e];
-    }
-    // 第三阶段 3.2（2.10.6）：整段按时间全局重排。
-    // 拉取是「从新到旧」一批批 append，会让 history 数组变成时间乱序；
-    // 而记忆回填靠「时间上下文」提老事件——乱序喂入会让模型只能提取近期孤立片段。
-    // 所以批量入库后把「已有 + 本批」整段按 timestamp 升序重排（无时间戳的排最后），
-    // 保证 history[wxid] 始终按时间有序，回填游标（数组下标）= 时间推进。
-    NSArray *orderedAll = [cur sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        double ta = JGPTDouble(a[@"timestamp"]);
-        double tb = JGPTDouble(b[@"timestamp"]);
-        if (ta == 0 && tb == 0) return NSOrderedSame;
-        if (ta == 0) return NSOrderedDescending; // 无时间戳排最后
-        if (tb == 0) return NSOrderedAscending;
-        return ta < tb ? NSOrderedAscending : (ta > tb ? NSOrderedDescending : NSOrderedSame);
-    }];
     NSArray *previous = self.history[wxid];
-    self.history[wxid] = orderedAll;
-    BOOL saved = [self persistHistory];
-    if (!saved) self.history[wxid] = previous;
+    NSMutableArray *cur = [previous mutableCopy] ?: [NSMutableArray array];
+    NSMutableDictionary<NSArray *, NSMutableIndexSet *> *index = [NSMutableDictionary dictionary];
+    void (^indexEntry)(NSDictionary *, NSUInteger) = ^(NSDictionary *entry, NSUInteger pos) {
+        for (NSString *key in XMHistoryKeys(entry)) {
+            NSArray *identity = @[JGPTString(entry[@"accountID"]) ?: @"", key];
+            if (!index[identity]) index[identity] = [NSMutableIndexSet indexSet];
+            [index[identity] addIndex:pos];
+        }
+    };
+    for (NSUInteger i = 0; i < cur.count; i++) indexEntry(cur[i], i);
+    NSInteger inserted = 0;
+    BOOL changed = NO;
+    for (id raw in entries) {
+        if (![raw isKindOfClass:NSDictionary.class]) continue;
+        NSMutableDictionary *entry = [raw mutableCopy];
+        // 没有稳定来源 ID 的消息使用唯一的本地记载 ID，保留每次观测。
+        if (!JGPTString(entry[@"messageKey"]).length) entry[@"messageKey"] = [@"obs-" stringByAppendingString:NSUUID.UUID.UUIDString];
+        NSMutableIndexSet *matches = [NSMutableIndexSet indexSet];
+        for (NSString *key in XMHistoryKeys(entry)) {
+            NSArray *identity = @[JGPTString(entry[@"accountID"]) ?: @"", key];
+            if (index[identity]) [matches addIndexes:index[identity]];
+        }
+        NSMutableIndexSet *compatible = [NSMutableIndexSet indexSet];
+        [matches enumerateIndexesUsingBlock:^(NSUInteger pos, BOOL *stop) {
+            if (XMHistoryCompatible(cur[pos], entry)) [compatible addIndex:pos];
+        }];
+        if (compatible.count == 1 && matches.count == 1) {
+            NSUInteger pos = compatible.firstIndex;
+            NSDictionary *old = cur[pos];
+            NSMutableDictionary *merged = [old mutableCopy];
+            for (NSString *field in entry) {
+                if ([field isEqual:@"messageKey"] || [field isEqual:@"messageAliases"]) continue;
+                if (!merged[field] || merged[field] == NSNull.null) merged[field] = entry[field];
+            }
+            NSMutableSet *aliases = [XMHistoryKeys(old) mutableCopy];
+            [aliases unionSet:XMHistoryKeys(entry)];
+            NSString *oldKey = JGPTString(old[@"messageKey"]); if (oldKey.length) [aliases removeObject:oldKey];
+            if (aliases.count) merged[@"messageAliases"] = [aliases.allObjects sortedArrayUsingSelector:@selector(compare:)];
+            if (![merged isEqual:old]) { cur[pos] = merged; indexEntry(merged, pos); changed = YES; }
+            continue;
+        }
+        // 标识冲突或多个候选不能安全合并，保留证据；原生标识留在别名中。
+        if (matches.count) {
+            entry[@"messageAliases"] = [XMHistoryKeys(entry).allObjects sortedArrayUsingSelector:@selector(compare:)];
+            entry[@"messageKey"] = [@"obs-" stringByAppendingString:NSUUID.UUID.UUIDString];
+            entry[@"identityConflict"] = @YES;
+        }
+        [cur addObject:entry]; indexEntry(entry, cur.count - 1); inserted++; changed = YES;
+    }
+    if (changed) {
+        self.history[wxid] = XMOrderedHistory(cur);
+        if (![self persistHistory]) { self.history[wxid] = previous; inserted = 0; }
+    }
     [self.lock unlock];
-    return saved ? (NSInteger)fresh.count : 0;
+    return inserted;
 }
 
 - (NSString *)historyTextFor:(NSString *)wxid limit:(NSInteger)limit {
@@ -361,15 +420,32 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
 - (NSArray<NSDictionary *> *)historyEntriesForMessageKeys:(NSArray<NSString *> *)keys chat:(NSString *)wxid {
     if (!wxid.length || !keys.count) return @[];
     [self.lock lock];
-    NSArray *cur = self.history[wxid] ?: @[];
+    NSArray *cur = [self historyFor:wxid];
     NSMutableSet *want = [NSMutableSet setWithArray:keys];
     NSMutableArray *out = [NSMutableArray array];
     for (NSDictionary *e in cur) {
-        NSString *k = JGPTString(e[@"messageKey"]);
-        if (k.length && [want containsObject:k]) [out addObject:e];
+        if ([XMHistoryKeys(e) intersectsSet:want]) [out addObject:e];
     }
     [self.lock unlock];
     return out;
+}
+
+- (BOOL)hasCompleteSourcesForItem:(JGPTMemoryItem *)item {
+    if (!item.chatID.length || ![item.sourceMessageIds isKindOfClass:[NSArray class]] || !item.sourceMessageIds.count) return NO;
+    [self.lock lock];
+    BOOL verified = YES;
+    if ([[self storedRowForID:item.memoryId][@"removedAt"] doubleValue] > 0) { [self.lock unlock]; return NO; }
+    for (id key in item.sourceMessageIds) {
+        if (![key isKindOfClass:[NSString class]] || ![key length]) { verified = NO; break; }
+        NSArray *matches = [self historyEntriesForMessageKeys:@[key] chat:item.chatID];
+        if (matches.count != 1) { verified = NO; break; }
+        NSString *owner = JGPTString(matches.firstObject[@"accountID"]) ?: @"";
+        if (![owner isEqual:item.accountID ?: @""]) { verified = NO; break; }
+        if ([key isEqual:item.primarySourceId] && !item.isModelInference && (![matches.firstObject[@"directionVerified"] isEqual:@YES] || ![matches.firstObject[@"senderID"] isEqual:item.subjectID] || JGPTDouble(matches.firstObject[@"timestamp"]) != item.evidenceTime)) { verified=NO; break; }
+    }
+    if (item.primarySourceId.length && ![item.sourceMessageIds containsObject:item.primarySourceId]) verified=NO;
+    [self.lock unlock];
+    return verified;
 }
 
 - (BOOL)shouldSummarize:(NSString *)wxid {
@@ -385,33 +461,47 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
 
 #pragma mark - 结构化长期记忆（JGPTMemoryItem）
 
+// 有效期仅改变读取视图，不覆写用户存储中的历史状态。
+static void XMApplyEffectiveStatus(JGPTMemoryItem *m) {
+    if (m.status == JGPTMemoryStatusActive && m.validUntil > 0 && m.validUntil <= NSDate.date.timeIntervalSince1970) m.status = JGPTMemoryStatusExpired;
+}
+
 - (NSArray<JGPTMemoryItem *> *)decodeItems:(NSArray *)raw for:(NSString *)chatID {
     if (!raw.count) return @[];
     NSMutableArray *out = [NSMutableArray array];
     for (NSDictionary *d in raw) {
-        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        if (![d isKindOfClass:[NSDictionary class]] || [d[@"removedAt"] doubleValue] > 0) continue;
         JGPTMemoryItem *m = [JGPTMemoryItem itemWithDictionary:d];
         if (!m.chatID.length) m.chatID = chatID;
+        XMApplyEffectiveStatus(m);
         [out addObject:m];
     }
     return out;
 }
 
+// 只在写锁保护下调用；删除标记仍占用原 ID，旧回调不能重新利用它。
+- (NSDictionary *)storedRowForID:(NSString *)memoryId {
+    if (!memoryId.length) return nil;
+    for (NSString *chat in self.memoryItems) {
+        for (NSDictionary *row in self.memoryItems[chat]) if ([row[@"memoryId"] isEqual:memoryId]) return row;
+    }
+    return nil;
+}
+
 - (JGPTMemoryItem *)itemWithId:(NSString *)memoryId {
     if (!memoryId.length) return nil;
     [self.lock lock];
-    for (NSString *chat in self.memoryItems) {
-        for (NSDictionary *d in self.memoryItems[chat]) {
-            if ([d[@"memoryId"] isEqualToString:memoryId]) {
-                JGPTMemoryItem *m = [JGPTMemoryItem itemWithDictionary:d];
-                if (!m.chatID.length) m.chatID = chat;
-                [self.lock unlock];
-                return m;
-            }
+    NSDictionary *row = [self storedRowForID:memoryId];
+    JGPTMemoryItem *result = nil;
+    if (row && [row[@"removedAt"] doubleValue] <= 0) {
+        result = [JGPTMemoryItem itemWithDictionary:row];
+        XMApplyEffectiveStatus(result);
+        if (!result.chatID.length) for (NSString *chat in self.memoryItems) {
+            if ([self.memoryItems[chat] containsObject:row]) { result.chatID = chat; break; }
         }
     }
     [self.lock unlock];
-    return nil;
+    return result;
 }
 
 - (BOOL)deleteItem:(NSString *)memoryId chatID:(NSString *)chatID {
@@ -421,7 +511,14 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
     NSMutableArray *next = [previous mutableCopy];
     NSUInteger index = [next indexOfObjectPassingTest:^BOOL(NSDictionary *row, NSUInteger idx, BOOL *stop) { return [row[@"memoryId"] isEqual:memoryId]; }];
     if (!next || index == NSNotFound) { [self.lock unlock]; return NO; }
-    [next removeObjectAtIndex:index];
+    if ([next[index][@"removedAt"] doubleValue] > 0) { [self.lock unlock]; return YES; }
+    // 仅在用户显式删除条目时创建保留记录；消息及原记忆内容不被清空。
+    // 即使回退旧版本，状态也不会重新成为 active。
+    NSMutableDictionary *removed = [next[index] mutableCopy];
+    removed[@"removedPreviousStatus"] = removed[@"status"] ?: @(JGPTMemoryStatusActive);
+    removed[@"removedAt"] = @(NSDate.date.timeIntervalSince1970);
+    removed[@"status"] = @(JGPTMemoryStatusExpired);
+    next[index] = removed;
     self.memoryItems[chatID] = next;
     BOOL saved = [self persistMemoryItems];
     if (!saved) self.memoryItems[chatID] = previous;
@@ -475,6 +572,33 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
     return [self itemsForChatID:chatID status:JGPTMemoryStatusActive];
 }
 
+// 替代操作必须作用于同会话中仍可修改的目标。明确的自动版本变更还需校验最新存储状态。
+static BOOL XMValidReplacement(JGPTMemoryOp *op, JGPTMemoryItem *current) {
+    JGPTMemoryItem *next = op.replacement;
+    if (!current || ![current.chatID isEqual:op.target.chatID] || !next.memoryId.length ||
+        ![next.chatID isEqual:current.chatID] || [next.memoryId isEqual:current.memoryId]) return NO;
+    if (next.targetMemoryId.length) {
+        return [next.targetMemoryId isEqual:current.memoryId] && current.status == JGPTMemoryStatusActive &&
+            [(next.accountID ?: @"") isEqual:(current.accountID ?: @"")] && next.type == current.type && !next.isModelInference && !current.isModelInference &&
+            next.subjectID.length && [next.subjectID isEqual:current.subjectID] &&
+            current.evidenceTime > 0 && next.evidenceTime > current.evidenceTime;
+    }
+    return YES; // 现有人工批注契约
+}
+
+// 在写锁内再次确认，以覆盖同批、并发及回填重放；保留全部旧版本。
+static BOOL XMStoredReplay(NSArray *rows, JGPTMemoryItem *item) {
+    if (!item.sourceMessageIds.count || !item.content.length) return NO;
+    NSSet *sources = [NSSet setWithArray:item.sourceMessageIds];
+    for (NSDictionary *row in rows) {
+        JGPTMemoryItem *old = [JGPTMemoryItem itemWithDictionary:row];
+        if (old.type == item.type && old.isModelInference == item.isModelInference &&
+            [(old.accountID ?: @"") isEqual:(item.accountID ?: @"")] && [(old.subjectID ?: @"") isEqual:(item.subjectID ?: @"")] && [old.content isEqual:item.content] && old.sourceMessageIds.count &&
+            [sources isEqual:[NSSet setWithArray:old.sourceMessageIds]]) return YES;
+    }
+    return NO;
+}
+
 - (BOOL)applyMemoryOps:(NSArray<JGPTMemoryOp *> *)ops {
     if (!ops.count) return YES;
     [self.lock lock];
@@ -505,12 +629,16 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
         if (op.op == JGPTMemoryOpAdd) {
             if (![op.target.memoryId length]) { JGPTLog(@"[长期记忆] 拒绝新增：memoryId 为空 reason=%@", op.reason); [self.lock unlock]; return NO; }
             if ([seenInThisBatch containsObject:op.target.memoryId]) { JGPTLog(@"[长期记忆] 重复写入被拒：同批内同一 memoryId 出现两次 %@", op.target.memoryId); [self.lock unlock]; return NO; }
-            if ([self itemWithId:op.target.memoryId]) { JGPTLog(@"[长期记忆] 重复写入被拒：%@ 已存在", op.target.memoryId); [self.lock unlock]; return NO; }
+            if ([self storedRowForID:op.target.memoryId]) { JGPTLog(@"[长期记忆] 重复写入被拒：%@ 已存在", op.target.memoryId); [self.lock unlock]; return NO; }
             [seenInThisBatch addObject:op.target.memoryId];
         }
+        if (op.op == JGPTMemoryOpUpdate && ![[self itemWithId:op.target.memoryId].chatID isEqual:op.target.chatID]) { [self.lock unlock]; return NO; }
         if (op.op == JGPTMemoryOpSupersede || op.op == JGPTMemoryOpMarkDisputed) {
+            if (XMStoredReplay(self.memoryItems[op.target.chatID ?: @""], op.replacement)) continue;
             JGPTMemoryItem *existing = [self itemWithId:op.target.memoryId];
-            if (!existing) { JGPTLog(@"[长期记忆] 操作失败：目标 %@ 不存在（%@）", op.target.memoryId, op.reason); [self.lock unlock]; return NO; }
+            BOOL priorInBatch=[seenInThisBatch containsObject:op.target.memoryId];
+            if ((!priorInBatch && !XMValidReplacement(op, existing)) || !op.replacement.memoryId.length || [seenInThisBatch containsObject:op.replacement.memoryId] || [self storedRowForID:op.replacement.memoryId]) { JGPTLog(@"[长期记忆] 操作失败：目标 %@ 不存在（%@）", op.target.memoryId, op.reason); [self.lock unlock]; return NO; }
+            [seenInThisBatch addObject:op.replacement.memoryId];
         }
     }
 
@@ -522,11 +650,23 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
         for (NSInteger i = 0; i < (NSInteger)raw.count; i++) {
             if ([raw[i][@"memoryId"] isEqual:op.target.memoryId]) { idx = i; break; }
         }
+        if ((op.op == JGPTMemoryOpSupersede || op.op == JGPTMemoryOpMarkDisputed) && XMStoredReplay(raw, op.replacement)) continue;
+        if ((op.op == JGPTMemoryOpSupersede || op.op == JGPTMemoryOpMarkDisputed) &&
+            (!XMValidReplacement(op, [self itemWithId:op.target.memoryId]) || [self storedRowForID:op.replacement.memoryId])) {
+            self.memoryItems = [previousItems mutableCopy]; [self.lock unlock]; return NO;
+        }
         switch (op.op) {
             case JGPTMemoryOpAdd: {
+                if (XMStoredReplay(raw, op.target)) break;
                 NSDictionary *tmp = [op.target dictionaryRepresentation];
                 NSMutableDictionary *d = [tmp mutableCopy];
                 d[@"memoryId"] = op.target.memoryId;
+                // 有效期校验：显式 validUntil <= 显式 occurredAt 是非法组合，拒绝写入
+                if ([d[@"validUntil"] doubleValue] > 0 && [d[@"occurredAt"] doubleValue] > 0 && [d[@"validUntil"] doubleValue] <= [d[@"occurredAt"] doubleValue]) {
+                    JGPTLog(@"[长期记忆] 拒绝写入：validUntil(%.0f) <= occurredAt(%.0f) 非法组合 memoryId=%@",
+                            [d[@"validUntil"] doubleValue], [d[@"occurredAt"] doubleValue], op.target.memoryId);
+                    [self.lock unlock]; return NO;
+                }
                 [raw addObject:d];
             } break;
             case JGPTMemoryOpUpdate: {
@@ -557,7 +697,7 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
                     d[@"updatedAt"] = @([[NSDate date] timeIntervalSince1970]);
                     raw[idx] = d;
                 }
-                if (op.replacement.memoryId.length && ![self itemWithId:op.replacement.memoryId]) {
+                if (op.replacement.memoryId.length && ![self storedRowForID:op.replacement.memoryId]) {
                     NSDictionary *tmp = [op.replacement dictionaryRepresentation];
                     NSMutableDictionary *d = [tmp mutableCopy];
                     d[@"status"] = @(JGPTMemoryStatusDisputed);
@@ -620,11 +760,14 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
         if (op.op == JGPTMemoryOpAdd) {
             if (![op.target.memoryId length]) ok = NO;
             else if ([seenInThisBatch containsObject:op.target.memoryId]) ok = NO;
-            else if ([self itemWithId:op.target.memoryId]) ok = NO;
+            else if ([self storedRowForID:op.target.memoryId]) ok = NO;
             if (ok) [seenInThisBatch addObject:op.target.memoryId];
         }
+        if (op.op == JGPTMemoryOpUpdate && ![[self itemWithId:op.target.memoryId].chatID isEqual:op.target.chatID]) ok = NO;
         if (op.op == JGPTMemoryOpSupersede || op.op == JGPTMemoryOpMarkDisputed) {
-            if (![self itemWithId:op.target.memoryId]) ok = NO;
+            NSArray *rows = self.memoryItems[op.target.chatID ?: @""];
+            if (XMStoredReplay(rows, op.replacement)) continue;
+            if (!XMValidReplacement(op, [self itemWithId:op.target.memoryId]) || [self storedRowForID:op.replacement.memoryId]) ok = NO;
         }
         if (ok) {
             // 存储 schema 与现有 persistMemoryItems 一致：memoryItems[chat] -> NSArray<NSDictionary>
@@ -636,6 +779,7 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
             }
             switch (op.op) {
                 case JGPTMemoryOpAdd: {
+                    if (XMStoredReplay(list, op.target)) break;
                     NSMutableDictionary *d = [[op.target dictionaryRepresentation] mutableCopy];
                     d[@"memoryId"] = op.target.memoryId;
                     [list addObject:d];
@@ -646,11 +790,6 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
                         NSMutableDictionary *d = [list[idx] mutableCopy];
                         [d addEntriesFromDictionary:[op.target dictionaryRepresentation]];
                         list[idx] = d;
-                    } else {
-                        // 目标不存在时，Update 降级为新增（保留数据，不静默丢）
-                        NSMutableDictionary *d = [[op.target dictionaryRepresentation] mutableCopy];
-                        d[@"memoryId"] = op.target.memoryId;
-                        [list addObject:d];
                     }
                     if (resultsOut) resultsOut[@"updated"] = @(resultsOut[@"updated"].integerValue + 1);
                 } break;
@@ -662,7 +801,7 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
                         d[@"updatedAt"] = @([[NSDate date] timeIntervalSince1970]);
                         list[idx] = d;
                     }
-                    if (op.replacement.memoryId.length && ![self itemWithId:op.replacement.memoryId]) {
+                    if (op.replacement.memoryId.length && ![self storedRowForID:op.replacement.memoryId]) {
                         NSMutableDictionary *d = [[op.replacement dictionaryRepresentation] mutableCopy];
                         d[@"memoryId"] = op.replacement.memoryId;
                         [list addObject:d];
@@ -676,7 +815,7 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
                         d[@"updatedAt"] = @([[NSDate date] timeIntervalSince1970]);
                         list[idx] = d;
                     }
-                    if (op.replacement.memoryId.length && ![self itemWithId:op.replacement.memoryId]) {
+                    if (op.replacement.memoryId.length && ![self storedRowForID:op.replacement.memoryId]) {
                         NSMutableDictionary *d = [[op.replacement dictionaryRepresentation] mutableCopy];
                         d[@"memoryId"] = op.replacement.memoryId;
                         d[@"status"] = @(JGPTMemoryStatusDisputed);
@@ -694,7 +833,15 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
                     (long)op.op, op.target.chatID, op.target.memoryId);
         }
     }
-    if (![self persistMemoryItems]) { self.memoryItems = [previousItems mutableCopy]; [self.lock unlock]; return NO; }
+    if (![self persistMemoryItems]) {
+        self.memoryItems = [previousItems mutableCopy];
+        if (resultsOut) {
+            for (NSString *key in @[@"added", @"updated", @"superseded", @"disputed"]) resultsOut[key] = @0;
+            resultsOut[@"allOk"] = @0;
+            resultsOut[@"writeFailed"] = @1;
+        }
+        [self.lock unlock]; return NO;
+    }
     [self.lock unlock];
     if (resultsOut) resultsOut[@"allOk"] = @(allOk ? 1 : 0);
     return allOk;
@@ -706,7 +853,7 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
     if (!note) return;
 
     [self.lock lock];
-    NSArray *existing = self.memoryItems[chatID] ?: @[];
+    NSArray *existing = [self itemsForChatID:chatID];
     [self.lock unlock];
     // 幂等：如果已经存在来源标记为 "legacy-note" 的记忆，说明这个会话迁移过了，直接返回
     for (JGPTMemoryItem *m in existing) {
@@ -728,7 +875,7 @@ static NSArray *XMOrderedHistory(NSArray *entries) {
             m.occurredAt = 0; // 旧摘要没有可靠的时间戳，不瞎编
             m.confidence = 0.6; // 保守上限，旧数据一律按"可能过时"处理
             m.isModelInference = NO;
-            m.status = JGPTMemoryStatusActive;
+            m.status = JGPTMemoryStatusDisputed; // 摘要无可验证原文，不进入当前事实
             [candidates addObject:m];
         }
     };

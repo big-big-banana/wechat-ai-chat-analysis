@@ -14,6 +14,11 @@
 - (NSArray<JGPTMemoryNote *> *)allNotes;
 
 - (NSArray<NSDictionary *> *)historyFor:(NSString *)wxid;
+- (NSArray<NSDictionary *> *)historyFor:(NSString *)wxid account:(NSString *)account includeUnbound:(BOOL)includeUnbound;
+- (BOOL)historyHasUnverifiedAccountForChat:(NSString *)wxid account:(NSString *)account;
+// 自动提取的独立幂等进度：身份包含原文版本，历史前插不会被跳过。
++ (NSString *)extractionIdentityForEntry:(NSDictionary *)entry;
++ (NSDictionary *)nextExtractionBatch:(NSArray<NSDictionary *> *)history processed:(NSSet<NSString *> *)processed maxMessages:(NSUInteger)maxMessages characterBudget:(NSUInteger)budget;
 // 完整历史（不做窗口裁剪），供「长期记忆提取」「完整分析」这类任务用
 - (NSArray<NSDictionary *> *)fullHistoryFor:(NSString *)wxid;
 - (NSArray<NSString *> *)chatIDsWithHistory;
@@ -37,6 +42,7 @@
 // P3.3：原文回溯。按 messageKey 反查原始消息 entry（可能多条，返回全部命中）。
 // 用于「检索到记忆 → 用 sourceMessageIds 找到原始消息」；不存在的 key 不返回（由调用方判 sourceVerified）。
 - (NSArray<NSDictionary *> *)historyEntriesForMessageKeys:(NSArray<NSString *> *)keys chat:(NSString *)wxid;
+- (BOOL)hasCompleteSourcesForItem:(JGPTMemoryItem *)item;
 // 记录一条消息进历史（任意类型，不只是文字；内部已带 messageKey 去重，
 // 同一条消息经多个 hook 投递也不会重复入库）。entry 的格式见 JGPTWeChat.historyLogEntryFor:
 - (void)logHistoryEntry:(NSDictionary *)entry forChat:(NSString *)wxid;
@@ -67,7 +73,8 @@
 - (BOOL)applyMemoryOps:(NSArray<JGPTMemoryOp *> *)ops
               resultsOut:(NSMutableDictionary<NSString *, NSNumber *> *)resultsOut;
 
-// 用户在 H5 显式管理某会话下的单条记忆，不改消息或相处笔记。
+// 用户显式移除单条提取结果；保留本地删除标记以阻止相同证据重放，不改消息或相处笔记。
+// 不是彻底忘记原文；原始聊天仍依照其独立授权可检索。
 - (BOOL)deleteItem:(NSString *)memoryId chatID:(NSString *)chatID;
 
 // 旧版 JGPTMemoryNote → 保守转成低置信度 JGPTMemoryItem（幂等，可重复执行；不删原 Note，只新增）

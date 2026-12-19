@@ -30,6 +30,14 @@
     d[@"isModelInference"] = @(self.isModelInference);
     if (self.annotation) d[@"annotation"] = self.annotation;
     if (self.workspaceCategory.length) d[@"workspaceCategory"] = self.workspaceCategory;
+    if (self.accountID.length) d[@"accountID"] = self.accountID;
+    if (self.subjectID.length) d[@"subjectID"] = self.subjectID;
+    if (self.primarySourceId.length) d[@"primarySourceId"] = self.primarySourceId;
+    if (self.changeKind.length) d[@"changeKind"] = self.changeKind;
+    if (self.targetMemoryId.length) d[@"targetMemoryId"] = self.targetMemoryId;
+    if (self.evidenceTime > 0) d[@"evidenceTime"] = @(self.evidenceTime);
+    d[@"validUntil"] = @(self.validUntil);
+    d[@"eventTimeRef"] = self.eventTimeRef ?: @{};
     return d;
 }
 
@@ -43,12 +51,22 @@
     m.content = get(@"content");
     m.sourceMessageIds = get(@"sourceMessageIds") ?: @[];
     m.occurredAt = [get(@"occurredAt") doubleValue];
+    id validUntil = get(@"validUntil");
+    if ([validUntil isKindOfClass:NSNumber.class] && [validUntil doubleValue] > MAX(0,m.occurredAt)) m.validUntil = [validUntil doubleValue];
+    id ref = get(@"eventTimeRef");
+    if ([ref isKindOfClass:NSDictionary.class] && [ref[@"anchor"] isKindOfClass:NSNumber.class] && [ref[@"anchor"] doubleValue] == m.occurredAt && m.occurredAt > 0 && [ref[@"precision"] isKindOfClass:NSNumber.class] && [ref[@"source"] isKindOfClass:NSNumber.class] && [ref[@"confidence"] isKindOfClass:NSNumber.class] && [ref[@"timezone"] isKindOfClass:NSString.class]) m.eventTimeRef = ref;
     m.createdAt = [get(@"createdAt") doubleValue] ?: [[NSDate date] timeIntervalSince1970];
     m.updatedAt = [get(@"updatedAt") doubleValue] ?: m.createdAt;
     m.confidence = [get(@"confidence") doubleValue];
     m.status = (JGPTMemoryStatus)[get(@"status") integerValue];
     m.supersededBy = get(@"supersededBy");
     m.annotation = get(@"annotation");
+    for (NSString *key in @[@"accountID", @"subjectID", @"primarySourceId", @"changeKind", @"targetMemoryId"]) {
+        id value = get(key);
+        if ([value isKindOfClass:[NSString class]]) [m setValue:value forKey:key];
+    }
+    id evidenceTime = get(@"evidenceTime");
+    if ([evidenceTime isKindOfClass:[NSNumber class]]) m.evidenceTime = [evidenceTime doubleValue];
     id workspaceCategory = get(@"workspaceCategory");
     if ([workspaceCategory isKindOfClass:NSString.class]) m.workspaceCategory = workspaceCategory;
     // 严格校验事实/推断不混淆：type==Inference 时 isModelInference 必须为 YES，反之必须为 NO；

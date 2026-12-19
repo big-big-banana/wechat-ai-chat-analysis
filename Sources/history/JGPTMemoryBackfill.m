@@ -4,6 +4,7 @@
 #import "JGPTMemoryResolver.h"
 #import "JGPTConfig.h"
 #import "JGPTCommon.h"
+#import "JGPTWeChat.h"
 
 // 每批最多消息条数（初始 200；Token 预算超时会进一步拆小）
 static const NSInteger kDefaultBatchSize = 200;
@@ -74,7 +75,10 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
 }
 
 @interface JGPTMemoryBackfill ()
+@property (nonatomic) BOOL waterUnreadable;
 @property (nonatomic, strong) NSMutableDictionary *water;   // chat -> {state, cursor}
+@property (nonatomic, strong) NSMutableSet *automaticRunning;
+@property (nonatomic, strong) NSMutableDictionary *automaticProgress;
 @property (nonatomic, strong) NSMutableDictionary *running; // chat -> ctrl token
 @property (nonatomic, strong) NSRecursiveLock *lock;
 // 2.10.7：每任务运行统计（ETA / token 累计 / 日期范围）
@@ -83,6 +87,19 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
 @property (nonatomic, strong) NSMutableDictionary *taskAvgMs;   // chat -> 已完成批平均耗时(ms)
 @property (nonatomic, strong) NSMutableDictionary *taskBatches; // chat -> 已完成批数
 @end
+
+// 水位绑定有序来源身份，而不是仅凭数组下标。旧水位缺少证据时暂停，不跳过历史。
+static NSArray *XMPrefixKeys(NSArray *raw, NSInteger cursor) {
+    if (cursor < 0 || cursor > (NSInteger)raw.count) return nil;
+    NSMutableArray *keys = [NSMutableArray arrayWithCapacity:cursor];
+    for (NSInteger i = 0; i < cursor; i++) {
+        NSDictionary *entry = raw[i];
+        NSString *key = entry[@"messageKey"];
+        if (![key isKindOfClass:[NSString class]] || !key.length) return nil;
+        [keys addObject:@[entry[@"accountID"] ?: @"", key]];
+    }
+    return keys;
+}
 
 @implementation JGPTMemoryBackfill
 
@@ -101,7 +118,9 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
     if (self = [super init]) {
         _lock = [[NSRecursiveLock alloc] init];
         _running = [NSMutableDictionary dictionary];
-        _water = [self loadWater] ? [[self loadWater] mutableCopy] : [NSMutableDictionary dictionary];
+        _automaticRunning=[NSMutableSet set]; _automaticProgress=[NSMutableDictionary dictionary];
+        _taskStart=[NSMutableDictionary dictionary]; _taskTokens=[NSMutableDictionary dictionary]; _taskAvgMs=[NSMutableDictionary dictionary]; _taskBatches=[NSMutableDictionary dictionary];
+        _water = [[self loadWater] mutableCopy] ?: [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -112,13 +131,94 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
     return base;
 }
 - (NSDictionary *)loadWater {
-    NSData *d = [NSData dataWithContentsOfFile:[[self dir] stringByAppendingPathComponent:kBackfillFile]];
-    NSDictionary *m = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-    return [m isKindOfClass:[NSDictionary class]] ? [m mutableCopy] : [NSMutableDictionary dictionary];
+    NSString *path = [[self dir] stringByAppendingPathComponent:kBackfillFile];
+    NSError *error = nil;
+    NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&error];
+    if (!data && [error.domain isEqual:NSCocoaErrorDomain] && error.code == NSFileReadNoSuchFileError) return @{};
+    id root = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    BOOL valid = [root isKindOfClass:NSDictionary.class];
+    if (valid) for (NSString *chat in root) if (![root[chat] isKindOfClass:NSDictionary.class]) { valid = NO; break; }
+    if (!valid) { self.waterUnreadable = YES; return @{}; }
+    return root;
 }
-- (void)persistWater {
+- (BOOL)persistWater {
+    if (self.waterUnreadable) return NO;
     NSData *d = [NSJSONSerialization dataWithJSONObject:self.water options:0 error:nil];
-    [d writeToFile:[[self dir] stringByAppendingPathComponent:kBackfillFile] atomically:YES];
+    return d && [d writeToFile:[[self dir] stringByAppendingPathComponent:kBackfillFile] atomically:YES];
+}
+
+// 自动进度只在完整落库后保存；独立于手动游标，避免两条链路相互覆盖。
+- (NSDictionary *)automaticProgressForChat:(NSString *)chat {
+    if (!chat.length) return @{};
+    [self.lock lock]; NSDictionary *info = [self.automaticProgress[chat] copy] ?: @{}; [self.lock unlock]; return info;
+}
+- (void)recordAutomaticProgress:(NSString *)chat state:(NSString *)state detail:(NSString *)detail done:(NSInteger)done total:(NSInteger)total batch:(NSInteger)batch {
+    if (!chat.length) return;
+    [self.lock lock]; self.automaticProgress[chat] = @{@"state":state, @"detail":detail ?: @"", @"done":@(done), @"total":@(total), @"batch":@(batch)}; [self.lock unlock];
+}
+- (void)extractNextAutomaticBatchForChat:(NSString *)chat {
+    if (!chat.length) return;
+    JGPTConfig *config=JGPTConfig.shared; JGPTRequestGuard guard=[config externalGuardForChat:chat memory:YES];
+    if (!guard() || ![config isAIConnected:chat]) {
+        NSString *reason = [JGPTMemoryStore.shared historyHasUnverifiedAccountForChat:chat account:[JGPTWeChat.shared selfWxid]] ? @"旧聊天记录的账号归属无法验证，已保留原记录并暂停 AI 整理。" : @"接入授权、模型接口或插件设置已变更，请检查设置。";
+        [self recordAutomaticProgress:chat state:@"blocked" detail:reason done:0 total:0 batch:0]; return;
+    }
+    [self.lock lock];
+    if (self.running[chat] || [self.automaticRunning containsObject:chat]) { [self.lock unlock]; return; }
+    id saved=self.water[chat][@"automaticProcessed"];
+    if (self.waterUnreadable || (saved && ![saved isKindOfClass:NSArray.class])) {
+        [self recordAutomaticProgress:chat state:@"error" detail:@"记忆进度文件无法读取，已停止整理以保护现有数据。" done:0 total:0 batch:0]; [self.lock unlock]; return;
+    }
+    NSArray *priorIds=[saved copy] ?: @[]; [self.automaticRunning addObject:chat]; [self.lock unlock];
+    JGPTMemoryStore *store=JGPTMemoryStore.shared;
+    NSArray *history=[store historyFor:chat]; NSSet *processed=[NSSet setWithArray:priorIds];
+    NSInteger done=0, total=history.count;
+    for (NSDictionary *entry in history) { NSString *identity=[JGPTMemoryStore extractionIdentityForEntry:entry]; if (identity && [processed containsObject:identity]) done++; }
+    NSDictionary *batch=[JGPTMemoryStore nextExtractionBatch:history processed:processed maxMessages:40 characterBudget:16000];
+    NSArray *slice=batch[@"entries"], *identities=batch[@"identities"];
+    if (!slice.count) {
+        [self.lock lock]; [self.automaticRunning removeObject:chat];
+        [self recordAutomaticProgress:chat state:batch ? @"complete" : @"blocked" detail:batch ? (total ? @"当前已同步的聊天均已整理，等待新消息。" : @"暂时没有可整理的本地聊天。") : @"聊天原文标识不可靠或单条消息超过预算，已暂停整理。" done:done total:total batch:0];
+        [self.lock unlock]; return;
+    }
+    [self recordAutomaticProgress:chat state:@"extracting" detail:@"正在等待 AI 分析并写入本批记忆…" done:done total:total batch:slice.count];
+    NSArray *existing=[store activeItemsForChatID:chat];
+    [JGPTMemoryExtractor extractFromTranscript:slice chatID:chat existing:existing guard:guard completion:^(NSArray *candidates,NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL committed=NO; BOOL authorized=guard() && [config isAIConnected:chat];
+            if (!error && authorized) {
+                NSMutableArray *ops=[NSMutableArray array]; BOOL valid=YES;
+                for (NSDictionary *entry in slice) {
+                    NSArray *matches=[store historyEntriesForMessageKeys:@[entry[@"messageKey"]] chat:chat];
+                    if (matches.count!=1 || ![[JGPTMemoryStore extractionIdentityForEntry:entry] isEqual:[JGPTMemoryStore extractionIdentityForEntry:matches.firstObject]]) { valid=NO; break; }
+                }
+                if (valid) {
+                    NSArray *current=[store itemsForChatID:chat];
+                    [ops addObjectsFromArray:[JGPTMemoryResolver resolveCandidates:candidates relatedMemories:current]];
+                    committed=[store applyMemoryOps:ops resultsOut:nil];
+                }
+            }
+            [self.lock lock];
+            if (committed) {
+                NSDictionary *prior=self.water[chat]; NSMutableDictionary *updated=[prior mutableCopy] ?: [NSMutableDictionary dictionary];
+                NSMutableOrderedSet *all=[NSMutableOrderedSet orderedSetWithArray:priorIds]; [all addObjectsFromArray:identities];
+                updated[@"automaticProcessed"]=all.array; updated[@"automaticUpdatedAt"]=@(NSDate.date.timeIntervalSince1970); self.water[chat]=updated;
+                if (![self persistWater]) { self.water[chat]=prior; committed=NO; JGPTLog(@"[长期记忆] 自动进度写入失败，下次安全重放"); }
+            }
+            if (committed) {
+                NSInteger advanced=done+(NSInteger)identities.count;
+                [self recordAutomaticProgress:chat state:advanced>=total ? @"complete" : @"waiting" detail:advanced>=total ? @"当前批次已保存，继续等待新消息。" : @"本批已保存，等待下一批自动整理。" done:advanced total:total batch:0];
+            } else {
+                NSString *detail = !authorized ? @"授权已变更，未提交本批记忆。" : error ? [NSString stringWithFormat:@"AI 整理失败：%@",error.localizedDescription ?: @"未知错误"] : @"原文发生变化或记忆、进度写入失败，本批未确认，稍后重试。";
+                [self recordAutomaticProgress:chat state:@"error" detail:detail done:done total:total batch:0];
+            }
+            [self.automaticRunning removeObject:chat]; [self.lock unlock];
+        });
+    }];
+}
+
+- (NSTimeInterval)automaticUpdatedAtForChat:(NSString *)chat {
+    [self.lock lock]; NSTimeInterval time = [self.water[chat][@"automaticUpdatedAt"] doubleValue]; [self.lock unlock]; return time;
 }
 
 #pragma mark - 查询
@@ -170,15 +270,15 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
              userInfo:@{NSLocalizedDescriptionKey:@"记忆开关未开启"}]);
         return;
     }
-    // 白名单闸门：空白名单=不限制；非空时未授权会话一律拒绝，不静默跑
-    if (![[JGPTConfig shared] isMemoryExtractAllowed:chat]) {
+    JGPTRequestGuard guard = [JGPTConfig.shared externalGuardForChat:chat memory:YES];
+    if (!guard()) {
         if (completion) completion(chat, zc, YES, NO,
             [NSError errorWithDomain:@"JGPTBackfill" code:3
-             userInfo:@{NSLocalizedDescriptionKey:@"该会话未加入记忆提取白名单（设置页可管理）"}]);
+             userInfo:@{NSLocalizedDescriptionKey:@"记忆提取未获明确外发授权或不在白名单"}]);
         return;
     }
     [self.lock lock];
-    if (self.running[chat]) {
+    if (self.running[chat] || [self.automaticRunning containsObject:chat]) {
         [self.lock unlock];
         if (completion) completion(chat, zc, NO, NO,
             [NSError errorWithDomain:@"JGPTBackfill" code:2
@@ -189,26 +289,34 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
     self.running[chat] = ctrl;
     XMCtlSet(XMPausedCtl(), chat, NO);
     XMCtlSet(XMCancelCtl(), chat, NO);
-    self.water[chat] = @{ @"state": @(JGPTBackfillStateRunning), @"cursor": @([self cursorForChat:chat]) };
-    [self persistWater];
+    NSDictionary *priorWater = self.water[chat];
+    NSMutableDictionary *runningWater = [priorWater mutableCopy] ?: [NSMutableDictionary dictionary];
+    runningWater[@"state"] = @(JGPTBackfillStateRunning);
+    runningWater[@"cursor"] = @([self cursorForChat:chat]);
+    self.water[chat] = runningWater;
+    if (![self persistWater]) {
+        self.water[chat] = priorWater; [self.running removeObjectForKey:chat];
+        [self.lock unlock];
+        if (completion) completion(chat, zc, NO, NO, [NSError errorWithDomain:@"JGPTBackfill" code:5 userInfo:@{NSLocalizedDescriptionKey:@"回填水位不可写，未启动任务"}]);
+        return;
+    }
     [self.lock unlock];
 
     NSInteger bs = batchSize > 0 ? batchSize : kDefaultBatchSize;
     NSInteger tb = tokenBudget > 0 ? tokenBudget : kDefaultTokenBudget;
     JGPTMemoryStore *store = [JGPTMemoryStore shared];
-    // 第三阶段 3.2（2.10.6）：回填前先把该会话历史按时间重排（修复早期「从新到旧 append
-    // 导致数组乱序」的问题），这样「数组下标 = 时间位置」，模型每批拿到的是连续时间线，
-    // 老的关键事件有了上下文、能被提取出来，记忆不再"停留近期"。
-    // 重排后旧的数组下标水位作废：若本次是「从头全量」（cursor==0）保持 0；
-    // 若是续跑（cursor>0）且库刚被重排过，续跑锚点会偏，所以重排发生就强制从头再跑一次。
-    BOOL resort = [store resortHistoryFor:chat];
+    [store resortHistoryFor:chat];
     NSArray *raw = [store historyFor:chat];
     NSInteger total = (NSInteger)raw.count;
     NSInteger startCursor = [self cursorForChat:chat];
-    if (resort && startCursor > 0) {
-        startCursor = 0; // 库被重排，旧下标水位不可信，从头全量
-    }
     NSMutableDictionary *counts = [JGPTMemoryBackfill initialCounts];
+    NSArray *prefix = XMPrefixKeys(raw, startCursor);
+    if (startCursor > 0 && (!prefix || ![prefix isEqual:priorWater[@"prefixKeys"]])) {
+        [self finishLoop:chat ctrl:ctrl done:startCursor total:total finished:NO cancelled:NO
+                   error:[NSError errorWithDomain:@"JGPTBackfill" code:6 userInfo:@{NSLocalizedDescriptionKey:@"历史顺序或旧水位来源不可验证，已暂停；可明确选择从头重新提取"}]
+                  counts:counts progress:progressBlock completion:completion];
+        return;
+    }
     // 2.10.7：从头全量时重置本任务运行统计；续跑保留累计
     if (startCursor == 0) {
         [self.lock lock];
@@ -226,7 +334,7 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
                     progress:progressBlock completion:completion];
             return;
         }
-        [self runBatchForChat:chat ctrl:ctrl raw:raw cursor:startCursor total:total
+        [self runBatchForChat:chat ctrl:ctrl guard:guard raw:raw cursor:startCursor total:total
                    batchSize:bs tokenBudget:tb counts:counts
                    progress:progressBlock completion:completion];
     });
@@ -243,8 +351,10 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
 
 - (void)resetCursorForChat:(NSString *)chat {
     [self.lock lock];
-    self.water[chat] = @{ @"state": @(JGPTBackfillStateIdle), @"cursor": @0 };
-    [self persistWater];
+    NSDictionary *prior = self.water[chat];
+    NSMutableDictionary *reset=[prior mutableCopy] ?: [NSMutableDictionary dictionary];
+    reset[@"state"]=@(JGPTBackfillStateIdle); reset[@"cursor"]=@0; [reset removeObjectForKey:@"prefixKeys"]; self.water[chat]=reset;
+    if (![self persistWater]) self.water[chat] = prior;
     [self.lock unlock];
 }
 
@@ -297,6 +407,7 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
 
 - (void)runBatchForChat:(NSString *)chat
                    ctrl:(NSObject *)ctrl
+                  guard:(JGPTRequestGuard)guard
                     raw:(NSArray *)raw
                  cursor:(NSInteger)cursor
                   total:(NSInteger)total
@@ -305,6 +416,10 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
                  counts:(NSMutableDictionary *)counts
                  progress:(JGPTBackfillBatchBlock)progressBlock
                completion:(JGPTBackfillFinishBlock)completion {
+    if (!guard()) {
+        [self finishLoop:chat ctrl:ctrl done:cursor total:total finished:NO cancelled:NO error:[NSError errorWithDomain:@"JGPTAuthorization" code:1 userInfo:@{NSLocalizedDescriptionKey:@"授权已变更，回填已停止"}] counts:counts progress:progressBlock completion:completion];
+        return;
+    }
     if (XMCtlBool(XMCancelCtl(), chat)) {
         [self finishLoop:chat ctrl:ctrl done:cursor total:total finished:NO cancelled:YES error:nil counts:counts
                   progress:progressBlock completion:completion];
@@ -334,17 +449,6 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
 
     JGPTMemoryStore *store = [JGPTMemoryStore shared];
     NSArray *existing = [store activeItemsForChatID:chat];
-    // sourceMessageIds 只保留真实存在的 messageKey（防模型幻觉 id 污染溯源）
-    NSMutableSet *realKeys = [NSMutableSet set];
-    for (NSDictionary *m in slice) {
-        NSString *k = JGPTString(m[@"messageKey"]);
-        if (k.length) [realKeys addObject:k];
-    }
-    for (NSDictionary *m in raw) {
-        NSString *k = JGPTString(m[@"messageKey"]);
-        if (k.length) [realKeys addObject:k];
-    }
-
     // 本批时间范围 + token 估算（供进度条明细行展示）
     int32_t sliceMinT = 0, sliceMaxT = 0;
     for (NSDictionary *m in slice) {
@@ -356,7 +460,7 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
     }
     NSInteger batchTokens = XMBatchTokenEstimate(slice);
     double batchStartEpoch = [[NSDate date] timeIntervalSince1970];
-    [JGPTMemoryExtractor extractFromTranscript:slice chatID:chat existing:existing
+    [JGPTMemoryExtractor extractFromTranscript:slice chatID:chat existing:existing guard:guard
                                      completion:^(NSArray *candidates, NSError *error) {
         if (error) {
             XMLogBackfillRun(chat, cursor, total, (NSInteger)slice.count, 0, counts, 0, NO, NO,
@@ -366,24 +470,18 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
                     progress:progressBlock completion:completion];
             return;
         }
-        NSMutableArray *ops = [NSMutableArray array];
-        for (JGPTMemoryItem *cand in candidates) {
-            if (cand.sourceMessageIds.count) {
-                NSMutableArray *kept = [NSMutableArray array];
-                for (NSString *id in cand.sourceMessageIds) {
-                    if ([id isKindOfClass:[NSString class]] && [realKeys containsObject:id]) [kept addObject:id];
-                }
-                cand.sourceMessageIds = [kept copy];
-            }
-            NSArray *resolved = [JGPTMemoryResolver resolveCandidate:cand relatedMemories:existing];
-            [ops addObjectsFromArray:resolved];
-        }
+        NSArray *ops=[JGPTMemoryResolver resolveCandidates:candidates relatedMemories:[store itemsForChatID:chat]];
         dispatch_async(dispatch_get_main_queue(), ^{
             // 分类型计数：单条校验失败只跳过该条、不拖累整批；累计进 counts 实时回传
             NSMutableDictionary *batch = [NSMutableDictionary dictionary];
-            if (ops.count) [store applyMemoryOps:ops resultsOut:batch];
+            BOOL allowed = guard() && !XMCtlBool(XMCancelCtl(), chat) && !XMCtlBool(XMPausedCtl(), chat);
+            BOOL committed = allowed && (!ops.count || [store applyMemoryOps:ops resultsOut:batch]);
             for (NSString *k in @[@"added", @"updated", @"superseded", @"disputed", @"skipped"]) {
                 counts[k] = @([counts[k] integerValue] + [batch[k] integerValue]);
+            }
+            if (!committed) {
+                [self finishLoop:chat ctrl:ctrl done:cursor total:total finished:NO cancelled:XMCtlBool(XMCancelCtl(), chat) error:[NSError errorWithDomain:@"JGPTBackfill" code:4 userInfo:@{NSLocalizedDescriptionKey:allowed ? @"记忆批次未完整提交，停止推进水位" : @"回填已停止或授权变更"}] counts:counts progress:progressBlock completion:completion];
+                return;
             }
             // 诊断：每批落一条运行记录（喂了几条 / 候选数 / 分类型 / 耗时）
             int32_t batchMs = (int32_t)([[NSDate date] timeIntervalSince1970] - batchStartEpoch) * 1000;
@@ -403,7 +501,10 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
             }
             [self.lock unlock];
 
-            [self recordProgress:chat cursor:end state:JGPTBackfillStateRunning];
+            if (![self recordProgress:chat cursor:end raw:raw state:JGPTBackfillStateRunning]) {
+                [self finishLoop:chat ctrl:ctrl done:cursor total:total finished:NO cancelled:NO error:[NSError errorWithDomain:@"JGPTBackfill" code:5 userInfo:@{NSLocalizedDescriptionKey:@"记忆已提交，但水位写入失败；停止任务，需安全重放"}] counts:counts progress:progressBlock completion:completion];
+                return;
+            }
             // 2.10.7：回传「详细步骤」进度信息（进度条 + 日期/token/剩余时间）
             if (progressBlock) {
                 NSDictionary *info = [self buildProgressInfo:chat cursor:end total:total
@@ -417,7 +518,7 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
                         finished:YES cancelled:NO error:nil counts:counts
                         progress:progressBlock completion:completion];
             } else {
-                [self runBatchForChat:chat ctrl:ctrl raw:raw cursor:end total:total
+                [self runBatchForChat:chat ctrl:ctrl guard:guard raw:raw cursor:end total:total
                        batchSize:batchSize tokenBudget:tokenBudget counts:counts
                        progress:progressBlock completion:completion];
             }
@@ -425,11 +526,15 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
     }];
 }
 
-- (void)recordProgress:(NSString *)chat cursor:(NSInteger)cursor state:(JGPTBackfillState)state {
-    [self.lock lock];
-    self.water[chat] = @{ @"state": @(state), @"cursor": @((NSInteger)cursor) };
-    [self persistWater];
-    [self.lock unlock];
+- (BOOL)recordProgress:(NSString *)chat cursor:(NSInteger)cursor raw:(NSArray *)raw state:(JGPTBackfillState)state {
+    NSArray *prefix = XMPrefixKeys(raw, cursor);
+    if (!prefix) return NO;
+    [self.lock lock]; NSDictionary *prior = self.water[chat];
+    NSMutableDictionary *updated=[prior mutableCopy] ?: [NSMutableDictionary dictionary];
+    updated[@"state"]=@(state); updated[@"cursor"]=@(cursor); updated[@"prefixKeys"]=prefix; self.water[chat]=updated;
+    BOOL saved = [self persistWater];
+    if (!saved) self.water[chat] = prior;
+    [self.lock unlock]; return saved;
 }
 
 - (void)finishLoop:(NSString *)chat
@@ -446,8 +551,17 @@ static void XMCtlSet(NSMutableDictionary *ctl, NSString *k, BOOL on) {
                               : (cancelled ? JGPTBackfillStateCancelled : JGPTBackfillStatePaused);
     [self.lock lock];
     [self.running removeObjectForKey:chat];
-    self.water[chat] = @{ @"state": @(final), @"cursor": @((NSInteger)done) };
-    [self persistWater];
+    NSDictionary *prior = self.water[chat];
+    NSMutableDictionary *finalWater = [prior mutableCopy] ?: [NSMutableDictionary dictionary];
+    finalWater[@"state"] = @(final);
+    // 只有 recordProgress 成功才可以推进已持久化的水位。
+    done = [self cursorForChat:chat];
+    finalWater[@"cursor"] = @(done);
+    self.water[chat] = finalWater;
+    if (![self persistWater]) {
+        self.water[chat] = prior; finished = NO; done = [self cursorForChat:chat];
+        if (!error) error = [NSError errorWithDomain:@"JGPTBackfill" code:5 userInfo:@{NSLocalizedDescriptionKey:@"回填结束状态未保存"}];
+    }
     XMCtlSet(XMCancelCtl(), chat, NO);
     XMCtlSet(XMPausedCtl(), chat, NO);
     [self.lock unlock];

@@ -26,7 +26,7 @@ const boot = () => {
     if (p.chatID && !granted.includes(p.chatID)) throw Error('该会话未授权');
     switch (method) {
       case 'workspace.catalog': return {chats:chats.filter(c=>c.name.includes(p.query||'')).map(c=>({...c,authorized:granted.includes(c.id)})),granted:chats.filter(c=>granted.includes(c.id)),more:false};
-      case 'chat.permissions': return {externalChatIDs:[],endpoint:'model.example.invalid'};
+      case 'chat.permissions': return {externalChatIDs:granted,endpoint:'model.example.invalid'};
       case 'history.setAuthorizedChats': granted=[...p.chatIDs];token=null;return {};
       case 'workspace.home': { const e=eventList({}).filter(x=>x.status==='open'); return {todayCount:granted.length,openCount:e.length,upcomingCount:e.length,lastMessageAt:granted.length?now:0,chats:chats.filter(c=>granted.includes(c.id)).map(c=>({...c,count:1,summary:c.group?group.text:message.text})),events:e,upcoming:e,memories:memoryList({})}; }
       case 'workspace.thread': return {chat:chats.find(c=>c.id===p.chatID),messages:[p.chatID===a?message:group],events:eventList(p),memories:memoryList(p),summary:'本机会话摘要：双方正在准备远山方案。',more:false};
@@ -111,7 +111,7 @@ async function layout(page) { assert.equal(await page.evaluate(()=>document.docu
       await dialog.getByRole('button',{name:'关闭',exact:true}).click();
       await page.getByRole('searchbox').fill('无匹配'); await page.getByRole('button',{name:'检索资料',exact:true}).click();await waitText(page,'证据不足');
       await route(page,'首页');await page.getByRole('button',{name:'授权与隐私',exact:true}).filter({visible:true}).first().click();
-      await waitText(page,'已选 2 / 5 个会话'); await dialog.getByRole('checkbox',{name:'林舟（测试）',exact:true}).uncheck(); await dialog.getByRole('checkbox',{name:'远山项目组（测试）',exact:true}).uncheck();
+      await waitText(page,'已接入 2 个会话'); await dialog.getByRole('checkbox',{name:'林舟（测试）',exact:true}).uncheck(); await dialog.getByRole('checkbox',{name:'远山项目组（测试）',exact:true}).uncheck();
       await dialog.getByRole('button',{name:'保存授权范围',exact:true}).click();await waitText(page,'授权范围已更新');
       await route(page,'会话');await waitText(page,'还没有已授权的会话'); assert.equal(await page.getByText('我答应明天把远山项目方案发给你，会议前先对齐。').count(),0);
       console.log(`${name}: 实际渲染、原文、标记、记忆增改删、候选确认、日历、跨会话合并、AI 确认、撤权通过`);await page.close();

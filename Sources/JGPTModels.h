@@ -20,6 +20,9 @@ typedef NS_ENUM(NSInteger, JGPTMemoryStatus) {
 
 // 一条结构化长期记忆（区别于 JGPTMemoryNote 的"整段摘要"，这是"单条事实/推断"的粒度）
 @interface JGPTMemoryItem : NSObject
+// 事件时间保留完整精度、来源和时区；明确有效期单独记录，0 表示未知。
+@property (nonatomic, assign) NSTimeInterval validUntil;
+@property (nonatomic, copy) NSDictionary *eventTimeRef;
 
 @property (nonatomic, copy) NSString *memoryId;         // uuid，稳定不变
 @property (nonatomic, copy) NSString *chatID;
@@ -38,6 +41,14 @@ typedef NS_ENUM(NSInteger, JGPTMemoryStatus) {
 @property (nonatomic, copy) NSString *annotation;
 // H5 的用户分类独立于解析器使用的原生枚举。
 @property (nonatomic, copy) NSString *workspaceCategory;
+// 新提取记录才有这些字段：旧记录不自动猜测主体或事项归属。
+@property (nonatomic, copy) NSString *accountID; // 来源所属微信账号，旧记录未知
+@property (nonatomic, copy) NSString *subjectID;
+@property (nonatomic, copy) NSString *primarySourceId; // 完整自述证据消息 ID
+@property (nonatomic, copy) NSString *changeKind; // new, update, correct, cancel, historical, dispute
+@property (nonatomic, copy) NSString *targetMemoryId;
+@property (nonatomic, assign) NSTimeInterval evidenceTime; // 原文发送时间；与事件时间不同
+
 
 - (NSDictionary *)dictionaryRepresentation;
 + (instancetype)itemWithDictionary:(NSDictionary *)dict;

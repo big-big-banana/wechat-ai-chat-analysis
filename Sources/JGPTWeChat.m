@@ -55,18 +55,16 @@ static NSString *JGPTStr(id obj, NSString *key) {
 - (id)contactMgr { return [self service:@"CContactMgr"]; }
 
 - (NSString *)selfWxid {
-    static NSString *cached = nil;
-    if (cached.length) return cached;
+    NSString *account = nil;
     @try {
         id mgr = [self contactMgr];
         id selfContact = nil;
         if (mgr && [mgr respondsToSelector:NSSelectorFromString(@"getSelfContact")])
             selfContact = ((id (*)(id, SEL))objc_msgSend)(mgr, NSSelectorFromString(@"getSelfContact"));
         NSString *wxid = JGPTStr(selfContact, @"m_nsUsrName");
-        if (!wxid.length) wxid = [[NSUserDefaults standardUserDefaults] stringForKey:@"mm_username"];
-        cached = wxid;
+        account = wxid; // 不使用旧账号缓存或无法核实的默认值。
     } @catch (__unused NSException *e) {}
-    return cached ?: @"";
+    return account ?: @"";
 }
 
 - (id)contactFor:(NSString *)wxid {
@@ -220,6 +218,13 @@ static NSString *JGPTStr(id obj, NSString *key) {
 
 - (BOOL)isOutgoing:(id)msgWrap {
     if (!msgWrap) return NO;
+    NSString *account = [self selfWxid], *rawFrom = [self fromOf:msgWrap], *rawTo = [self toOf:msgWrap];
+    if (account.length && [rawFrom isEqual:account]) return YES;
+    if (account.length && ![self isGroupMessage:msgWrap] && [rawTo isEqual:account] && rawFrom.length) return NO;
+    if (account.length && [self isGroupMessage:msgWrap]) {
+        NSString *real = JGPTStr(msgWrap, @"m_nsRealChatUsr");
+        if (real.length && ![real hasSuffix:@"@chatroom"]) return [real isEqual:account];
+    }
     for (NSString *key in @[@"m_uiIsSenderStatus", @"m_bIsSender", @"m_isSender"]) {
         id v = JGPTValue(msgWrap, key);
         if ([v respondsToSelector:@selector(boolValue)] && [v boolValue]) return YES;
@@ -248,15 +253,7 @@ static NSString *JGPTStr(id obj, NSString *key) {
     id local = JGPTValue(msgWrap, @"m_uiMesLocalID");
     if ([local respondsToSelector:@selector(unsignedIntValue)] && [local unsignedIntValue] > 0)
         return [NSString stringWithFormat:@"loc-%u", [local unsignedIntValue]];
-    NSString *from = [self fromOf:msgWrap];
-    NSString *content = [self contentOf:msgWrap];
-    if (from.length && content.length) {
-        // 退回内容哈希时把创建时间一起算进去：
-        // 只按 from+content 会让「同一句重复发送」共用一条分析。
-        id ts = JGPTValue(msgWrap, @"m_uiCreateTime");
-        unsigned int t = [ts respondsToSelector:@selector(unsignedIntValue)] ? [ts unsignedIntValue] : 0;
-        return [NSString stringWithFormat:@"%@-%lu-%u", from, (unsigned long)content.hash, t];
-    }
+    // 缺原生 ID 时不以正文/时间产生可碰撞的消息标识。
     return nil;
 }
 
@@ -283,6 +280,33 @@ static NSString *JGPTStr(id obj, NSString *key) {
     entry[@"content"] = content;
     entry[@"messageKey"] = key.length ? key : @"";
     entry[@"isOutgoing"] = outgoing ? @1 : @0;
+    NSString *account = [self selfWxid], *rawFrom = [self fromOf:msgWrap], *rawTo = [self toOf:msgWrap];
+    if (account.length) entry[@"accountID"] = account;
+    if (rawFrom.length) entry[@"rawFrom"] = rawFrom;
+    if (rawTo.length) entry[@"rawTo"] = rawTo;
+    NSString *serverID = nil, *localID = nil;
+    id svr = JGPTValue(msgWrap, @"m_n64MesSvrID"), loc = JGPTValue(msgWrap, @"m_uiMesLocalID");
+    if ([svr respondsToSelector:@selector(unsignedLongLongValue)] && [svr unsignedLongLongValue] > 0) serverID = [NSString stringWithFormat:@"svr-%llu", [svr unsignedLongLongValue]];
+    if ([loc respondsToSelector:@selector(unsignedIntValue)] && [loc unsignedIntValue] > 0) localID = [NSString stringWithFormat:@"loc-%u", [loc unsignedIntValue]];
+    if (serverID) entry[@"serverMessageID"] = serverID;
+    if (localID) entry[@"localMessageID"] = localID;
+    if (serverID && localID) entry[@"messageAliases"] = @[serverID, localID];
+    BOOL group = [self isGroupMessage:msgWrap];
+    NSString *sender = nil, *receiver = nil;
+    if (group) {
+        receiver = [rawFrom hasSuffix:@"@chatroom"] ? rawFrom : ([rawTo hasSuffix:@"@chatroom"] ? rawTo : nil);
+        // 原生字段待真机核实。群号不能作为发送者，未知保留未知。
+        NSString *realSender = JGPTStr(msgWrap, @"m_nsRealChatUsr");
+        if (account.length && [rawFrom isEqual:account]) sender = account;
+        else if (realSender.length && ![realSender hasSuffix:@"@chatroom"]) sender = realSender;
+    } else {
+        sender = rawFrom; receiver = rawTo;
+    }
+    if (sender.length) entry[@"senderID"] = sender;
+    if (receiver.length) entry[@"receiverID"] = receiver;
+    BOOL verified = account.length && sender.length && receiver.length && (group ? (outgoing == [sender isEqual:account]) : ([sender isEqual:account] != [receiver isEqual:account] && outgoing == [sender isEqual:account]));
+    entry[@"directionVerified"] = @(verified);
+
     // 第三阶段 3.1/3.2：把 m_uiCreateTime 补进 entry（timestamp），
     // 供导入器有序插入 / reextract 时间片过滤 / 断点续传用。读不到就 0（未知时间），不瞎编。
     NSTimeInterval tsSec = [self timestampForMessage:msgWrap];
@@ -438,7 +462,7 @@ static NSString *JGPTStr(id obj, NSString *key) {
         if (!mgr) mgr = [self service:@"WCPluginsMgr"];
         SEL sel = NSSelectorFromString(@"registerControllerWithTitle:version:controller:");
         if (!mgr || ![mgr respondsToSelector:sel]) return;
-        ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, sel, @"微信 AI 会话分析", @"3.1.2", @"JGPTMainVC");
+        ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, sel, @"微信 AI 会话分析", @"3.1.5", @"JGPTMainVC");
         JGPTLog(@"插件入口已注册（版本 2.13.0）");
     } @catch (NSException *e) {
         JGPTLog(@"注册插件异常 %@", e);

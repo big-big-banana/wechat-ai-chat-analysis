@@ -25,6 +25,8 @@ typedef void (^JGPTExporterFinish)(NSString *chat, NSInteger inserted, NSInteger
                progress:(JGPTExporterBatch)batchBlock
              completion:(JGPTExporterFinish)completion;
 
++ (void)exportChat:(NSString *)chat fromTime:(NSTimeInterval)fromTime toTime:(NSTimeInterval)toTime guard:(BOOL (^)(void))guard progress:(JGPTExporterBatch)batchBlock completion:(JGPTExporterFinish)completion;
+
 // 取会话当前已存历史条数（进度 / 断点水位展示用）
 + (NSInteger)storedCountFor:(NSString *)chat;
 

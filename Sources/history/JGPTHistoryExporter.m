@@ -28,7 +28,7 @@ static const NSInteger kStallBatches = 3;
 // 整段包 @try/@catch：CMessageMgr 线程敏感，objc_msgSend 打过去可能抛，抛了如实返回 @[]。
 static NSArray *XMPagedBatch(id mgr, SEL sel, NSString *chat,
                              int32_t anchorT, int32_t limit, int32_t *outLeftCount) {
-    if (!mgr || ![mgr respondsToSelector:sel]) return @[];
+    if (!mgr || ![mgr respondsToSelector:sel]) return nil;
     int32_t left = 0;
     if (outLeftCount) *outLeftCount = 0;
     @try {
@@ -43,7 +43,7 @@ static NSArray *XMPagedBatch(id mgr, SEL sel, NSString *chat,
     } @catch (__unused NSException *e) {
         JGPTLog(@"[历史导出] GetMsgByCreateTime 调用抛异常，按取不到处理 chat=%@ anchor=%d", chat, anchorT);
     }
-    return @[];
+    return nil;
 }
 
 // 从一批 wrap 里读最小 timestamp（这批最老一条），作为下一次向前翻页的锚点。
@@ -147,22 +147,26 @@ static void XMFini(JGPTExporterFinish completion, NSString *chat,
          toTime:(NSTimeInterval)toTime
         progress:(JGPTExporterBatch)batchBlock
       completion:(JGPTExporterFinish)completion {
-    if (!chat.length) {
-        XMFini(completion, chat, 0, 0, 0, YES, 0);
+    [self exportChat:chat fromTime:fromTime toTime:toTime guard:nil progress:batchBlock completion:completion];
+}
++ (void)exportChat:(NSString *)chat fromTime:(NSTimeInterval)fromTime toTime:(NSTimeInterval)toTime guard:(BOOL (^)(void))guard progress:(JGPTExporterBatch)batchBlock completion:(JGPTExporterFinish)completion {
+    if (!chat.length || (guard && !guard())) {
+        XMFini(completion, chat, 0, 0, 0, guard ? NO : YES, 0);
         return;
     }
     JGPTWeChat *wx = [JGPTWeChat shared];
     id mgr = [wx msgMgr];
     SEL sel = [self cursorSelector];
 
-    // 双兜底：CMessageMgr 或方法缺失 → no-op，如实回传「finished=YES」但不假装有数据
+    // 缺少历史读取接口时，自动接入报告未完成，旧手动入口保留原返回契约。
     if (!mgr || ![mgr respondsToSelector:sel]) {
         if (batchBlock) batchBlock(chat, @[], 0, 0);
-        XMFini(completion, chat, 0, 0, 0, YES, 0);
+        XMFini(completion, chat, 0, 0, 0, guard ? NO : YES, 0);
         return;
     }
 
     // 锚点：没给到点就用会话最新消息时间
+    if (guard && toTime <= 0 && ![mgr respondsToSelector:NSSelectorFromString(@"GetLastMsgCreateTime:")]) { XMFini(completion, chat,0,0,0,NO,0); return; }
     int32_t anchor = (toTime > 0) ? (int32_t)toTime : XMLastCreateTime(mgr, chat);
     if (anchor <= 0) {
         XMFini(completion, chat, 0, 0, 0, YES, 0);
@@ -172,12 +176,12 @@ static void XMFini(JGPTExporterFinish completion, NSString *chat,
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @try {
-            [self runPagedExport:chat mgr:mgr sel:sel anchor:anchor floor:floor
+            [self runPagedExport:chat mgr:mgr sel:sel anchor:anchor floor:floor guard:guard
                        progress:batchBlock completion:completion];
         } @catch (__unused NSException *e) {
             // 后台串行循环里任何未捕获异常都兜住，保证 completion 一定触发（不卡死 UI）
             JGPTLog(@"[历史导出] 后台循环异常（chat=%@），走异常完成路径", chat);
-            XMFini(completion, chat, 0, 0, 0, YES, 0);
+            XMFini(completion, chat, 0, 0, 0, guard ? NO : YES, 0);
         }
     });
 }
@@ -207,6 +211,7 @@ static void XMFini(JGPTExporterFinish completion, NSString *chat,
                    sel:(SEL)sel
                  anchor:(int32_t)anchor
                   floor:(int32_t)floor
+                  guard:(BOOL (^)(void))guard
                progress:(JGPTExporterBatch)batchBlock
              completion:(JGPTExporterFinish)completion {
     JGPTWeChat *wx = [JGPTWeChat shared];
@@ -218,11 +223,13 @@ static void XMFini(JGPTExporterFinish completion, NSString *chat,
     NSInteger stall = 0;          // 连续「没推进」的批数，超阈值就停，防死循环
 
     while (batches < kMaxBatches) {
+        if (guard && !guard()) break;
         int32_t leftCount = 0;
         // 取「CreateTime < cursorT」之前（更老）的最近 kBatchLimit 条
         NSArray *batch = XMPagedBatch(mgr, sel, chat, cursorT, (int32_t)kBatchLimit, &leftCount);
         batches += 1;
         totalFetched += (NSInteger)batch.count;
+        if (!batch) { reachedBottom = guard ? NO : YES; break; }
         if (!batch.count) { reachedBottom = YES; break; }
         // 返回数 < limit：已经是该区间末尾了（翻到底了）
         if ((NSInteger)batch.count < (NSInteger)kBatchLimit) reachedBottom = YES;
@@ -239,6 +246,7 @@ static void XMFini(JGPTExporterFinish completion, NSString *chat,
         } @catch (__unused NSException *e) {
             JGPTLog(@"[历史导出] 转换 entry 时异常，跳过坏项 chat=%@ 批=%ld", chat, (long)batches);
         }
+        if (guard && !guard()) break;
         NSInteger inserted = [store insertHistoryEntries:entries for:chat];
         totalInserted += inserted;
         if (batchBlock) batchBlock(chat, entries, (NSInteger)batch.count, inserted);
@@ -269,7 +277,7 @@ static void XMFini(JGPTExporterFinish completion, NSString *chat,
 
     NSInteger totalSkipped = totalFetched - totalInserted;
     if (totalSkipped < 0) totalSkipped = 0;
-    BOOL finished = reachedBottom || cursorT <= floor;
+    BOOL finished = (reachedBottom || cursorT <= floor) && (!guard || guard());
     XMFini(completion, chat, totalInserted, totalSkipped, totalFetched, finished, cursorT);
 }
 

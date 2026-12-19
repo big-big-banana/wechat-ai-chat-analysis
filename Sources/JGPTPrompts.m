@@ -23,11 +23,13 @@ static NSString *XMRenderSearchAndHints(JGPTContextPackage *pkg) {
             NSMutableString *line = [NSMutableString stringWithFormat:@"· [%@] %@", label, (r.content ?: @"")];
             [line appendFormat:@"  （来源:%@｜时间:%@｜置信度:%.2f｜原文已验证:%@）",
              src.length ? src : @"无", time, r.confidence, (r.sourceVerified ? @"是" : @"否")];
+            if (r.subjectID.length) [line appendFormat:@"｜主体ID:%@",r.subjectID];
+            else [line appendString:@"｜主体未知"];
             if (r.disambiguation.length) [line appendFormat:@"｜歧义:%@", r.disambiguation];
             [out appendString:[line stringByAppendingString:@"\n"]];
         }
         [out appendString:@"\n"];
-        [out appendString:@"以上是检索到的「相关历史/记忆」，作为判断的补充语境；原文已验证=是 的可当事实用，"
+        [out appendString:@"以上是检索到的「相关历史/记忆」，作为判断的补充语境；原文已验证仅表示来源可回溯，不能证明说法或模型总结真实；"
                            @"为否或有歧义标注的，谨慎采信、不要当确定事实；不要复述这些原文。\n"];
     }
     // 2) 查询理解里的语义提示（references/constraints/ambiguity，按语义，不当关键词）
@@ -110,14 +112,14 @@ static JGPTContextPackage *XMPkgFromLegacy(NSString *chatID, NSString *current, 
     [p appendString:@"\n"];
 
     NSString *brief = [pkg.memoryNote brief];
-    if (brief.length) [p appendFormat:@"【相处笔记】\n%@\n", brief];
+    if (brief.length && !pkg.longTermMemories.count) [p appendFormat:@"【旧相处笔记（未经原文校验，仅供参考，不作为事实；原文优先）】\n%@\n", brief];
     if (pkg.history.length) [p appendFormat:@"【最近对话】\n%@\n", pkg.history];
     // 结构化长期记忆（第一阶段之后新增的事实库），和旧的整段摘要【相处笔记】并存：
     // 事实类单独一段（明确告诉模型这是"之前确认过的事"，可以当判断依据），
     // 推断类（如果这次任务带的话）单独再一段，标注清楚"只是推测，不确定"
     if (pkg.longTermMemories.count) {
-        [p appendString:@"【之前确认过的事实】\n"];
-        for (JGPTMemoryItem *m in pkg.longTermMemories) [p appendFormat:@"· %@\n", m.content];
+        [p appendString:@"【历史记忆候选（原文可回溯，仍需以原文、主体和时间核实）】\n"];
+        for (JGPTMemoryItem *m in pkg.longTermMemories) [p appendFormat:@"· %@（主体ID:%@；来源:%@）\n",m.content,m.subjectID ?: @"未知",[m.sourceMessageIds componentsJoinedByString:@","]];
         [p appendString:@"\n"];
     }
     if (pkg.longTermInferences.count) {
@@ -133,7 +135,7 @@ static JGPTContextPackage *XMPkgFromLegacy(NSString *chatID, NSString *current, 
     [p appendFormat:@"【对方刚发来】%@\n", pkg.currentMessage ?: @""];
     // 明确告诉模型：上面几块是「背景材料」，不是要你复述/总结的对象；
     // 任务是基于它们做判断，输出必须落在 JSON 字段里，而不是把对话原文搬回去。
-    [p appendString:@"以上【相处笔记】【最近对话】【之前确认过的事实】都只是背景材料，帮你理解语境，不是要你复述、总结或引用它们；"
+    [p appendString:@"以上【相处笔记】【最近对话】【历史记忆候选（原文可回溯，仍需以原文、主体和时间核实）】都只是背景材料，帮你理解语境，不是要你复述、总结或引用它们；"
                     @"「对 ta 的一些推测」那段更是要小心，那只是猜测，不能当成事实去下判断。"
                     @"你的任务是先读懂【对方刚发来】这一条（结合前面的对话判断 ta 此刻真正在说的是什么），再回答下面的 JSON 字段；不要把对话内容本身当答案写出来。\n"];
 
@@ -163,7 +165,7 @@ static JGPTContextPackage *XMPkgFromLegacy(NSString *chatID, NSString *current, 
     NSMutableString *p = [NSMutableString stringWithString:@"你是很懂人心的真人，正在微信里看一段对话。\n"];
     if (note.relation.length) [p appendFormat:@"和对方的关系：%@。读懂对方时一定带上这层关系（亲人/伴侣/领导/陌生人，分寸完全不同）。\n", note.relation];
     NSString *brief = [note brief];
-    if (brief.length) [p appendFormat:@"【相处笔记】\n%@\n", brief];
+    if (brief.length) [p appendFormat:@"【旧相处笔记（未经原文校验，仅供参考，不作为事实；原文优先）】\n%@\n", brief];
     if (history.length) [p appendFormat:@"最近对话：\n%@\n", history];
     if (contact.length) [p appendFormat:@"对方称呼：%@\n", contact];
     [p appendFormat:@"现在对方发来：「%@」\n", text];
@@ -200,11 +202,11 @@ static JGPTContextPackage *XMPkgFromLegacy(NSString *chatID, NSString *current, 
     if (result.intent.length) [p appendFormat:@"对方意图：%@；情绪：%@；风险：%.0f/10\n", result.intent, result.mood ?: @"", result.risk];
     if (result.action.length) [p appendFormat:@"这一轮最佳动作：%@\n", result.action];
     if (result.humanRead.length) [p appendFormat:@"读心结论：%@\n", result.humanRead];
-    if ([pkg.memoryNote brief].length) [p appendFormat:@"相处笔记：\n%@\n", [pkg.memoryNote brief]];
+    if ([pkg.memoryNote brief].length && !pkg.longTermMemories.count) [p appendFormat:@"旧相处笔记（未经原文校验，仅供参考，不作为事实；原文优先）：\n%@\n", [pkg.memoryNote brief]];
     if (pkg.history.length) [p appendFormat:@"最近对话：\n%@\n", pkg.history];
     if (pkg.longTermMemories.count) {
-        [p appendString:@"之前确认过的事实（关于 ta 的稳定信息，不是这次对话的内容）：\n"];
-        for (JGPTMemoryItem *m in pkg.longTermMemories) [p appendFormat:@"· %@\n", m.content];
+        [p appendString:@"历史记忆候选（原文可回溯；不保证当前仍成立，也不一定关于对方）：\n"];
+        for (JGPTMemoryItem *m in pkg.longTermMemories) [p appendFormat:@"· %@（主体ID:%@；来源:%@）\n",m.content,m.subjectID ?: @"未知",[m.sourceMessageIds componentsJoinedByString:@","]];
     }
     if (pkg.longTermInferences.count) {
         [p appendString:@"对 ta 的一些推测（不确定，写回复时别太当真）：\n"];

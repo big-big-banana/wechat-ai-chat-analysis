@@ -91,7 +91,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
         case XMSectionApi: return 7;
         case XMSectionMedia: return 8;
         case XMSectionBehavior: return 11;  // 10 行行为开关 + 1 行图片存档
-        case XMSectionMemory: return 3;
+        case XMSectionMemory: return 2;
         case XMSectionHistory: return 2;
         case XMSectionAssistant: return 3;
         case XMSectionUsage: return 3;
@@ -227,13 +227,6 @@ typedef NS_ENUM(NSInteger, XMSection) {
     }
     if (s == XMSectionMemory) {
         if (r == 0) return [self cellWithTitle:@"查看记忆档案" detail:[NSString stringWithFormat:@"%lu 位", (unsigned long)[[JGPTMemoryVC allCount] unsignedIntegerValue]] accessory:UITableViewCellAccessoryDisclosureIndicator];
-        if (r == 1) {
-            NSSet *wl = [JGPTConfig shared].memoryExtractWhitelist;
-            NSString *detail = wl.count
-                ? [NSString stringWithFormat:@"已授权 %lu 个会话", (unsigned long)wl.count]
-                : @"未设限（对所有会话生效）";
-            return [self cellWithTitle:@"记忆提取白名单" detail:detail accessory:UITableViewCellAccessoryDisclosureIndicator];
-        }
         return [self cellWithTitle:@"清除全部记忆" detail:@"" accessory:UITableViewCellAccessoryNone];
     }
     if (s == XMSectionHistory) {
@@ -253,7 +246,7 @@ typedef NS_ENUM(NSInteger, XMSection) {
                             detail:[NSString stringWithFormat:@"今日 %@ / 累计 %@", u[@"today"], u[@"total"]]
                          accessory:UITableViewCellAccessoryNone];
     }
-    return [self cellWithTitle:@"关于" detail:@"版本 3.1.2" accessory:UITableViewCellAccessoryDisclosureIndicator];
+    return [self cellWithTitle:@"关于" detail:@"版本 3.1.5" accessory:UITableViewCellAccessoryDisclosureIndicator];
 }
 
 - (void)switchChanged:(UISwitch *)sw {
@@ -334,7 +327,6 @@ typedef NS_ENUM(NSInteger, XMSection) {
         }
     } else if (s == XMSectionMemory) {
         if (r == 0) [self.navigationController pushViewController:[[JGPTMemoryListVC alloc] init] animated:YES];
-        else if (r == 1) [self.navigationController pushViewController:[[JGPTWhitelistVC alloc] init] animated:YES];
         else [self confirmClearMemory];
     } else if (s == XMSectionHistory) {
         if (r == 0) {

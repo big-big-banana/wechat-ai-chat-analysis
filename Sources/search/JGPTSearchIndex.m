@@ -12,6 +12,7 @@ static NSInteger XMTokEst(NSString *s) { return s.length ? (NSInteger)(s.length 
     d[@"kind"] = self.kind ?: @"";
     d[@"chatID"] = self.chatID ?: @"";
     d[@"content"] = self.content ?: @"";
+    if (self.subjectID.length) d[@"subjectID"] = self.subjectID;
     d[@"sourceIds"] = self.sourceIds ?: @[];
     d[@"relevance"] = @((double)self.relevance);
     d[@"confidence"] = @((double)self.confidence);
@@ -34,6 +35,21 @@ static NSInteger XMTokEst(NSString *s) { return s.length ? (NSInteger)(s.length 
     return d;
 }
 @end
+
+// 以查询的真实日历区间过滤，跨月、跨年也不使用固定天数近似。
+static NSDateInterval *XMSearchInterval(JGPTTimeRef *ref) {
+    NSCalendarUnit units[] = {0, NSCalendarUnitSecond, NSCalendarUnitHour, NSCalendarUnitDay, NSCalendarUnitWeekOfYear, NSCalendarUnitMonth, NSCalendarUnitYear};
+    if (ref.anchor <= 0 || ref.precision <= 0 || (NSUInteger)ref.precision >= sizeof(units)/sizeof(*units)) return nil;
+    NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    calendar.timeZone = [NSTimeZone timeZoneWithName:ref.timezone ?: @"Asia/Shanghai"] ?: [NSTimeZone timeZoneWithName:@"Asia/Shanghai"];
+    calendar.firstWeekday = 2;
+    NSDate *start = nil; NSTimeInterval duration = 0;
+    if (![calendar rangeOfUnit:units[ref.precision] startDate:&start interval:&duration forDate:[NSDate dateWithTimeIntervalSince1970:ref.anchor]] || !start || duration <= 0) return nil;
+    return [[NSDateInterval alloc] initWithStartDate:start duration:duration];
+}
+static BOOL XMSearchContains(NSDateInterval *interval, double timestamp) {
+    return timestamp > 0 && timestamp >= interval.startDate.timeIntervalSince1970 && timestamp < interval.endDate.timeIntervalSince1970;
+}
 
 @implementation JGPTSearchIndex
 
@@ -71,33 +87,40 @@ static NSInteger XMKeywordHits(NSString *content, NSString *query) {
                              timeRange:(JGPTTimeRef *)timeRange {
     JGPTMemoryStore *store = [self store];
     NSMutableArray<JGPTSearchResult *> *out = [NSMutableArray array];
+    NSDateInterval *period = XMSearchInterval(timeRange);
 
     // ---- 1) 关键词 + 时间：扫原始历史 ----
     if (backends & (JGPTSearchBackendKeyword | JGPTSearchBackendTime)) {
         NSArray *hist = [store historyFor:self.chatID];
+        NSMutableDictionary<NSString *,NSNumber *> *keyCounts=[NSMutableDictionary dictionary];
+        for (NSDictionary *entry in hist) {
+            NSMutableSet *keys=[NSMutableSet set];
+            NSString *key=XStr(entry[@"messageKey"]); if (key.length) [keys addObject:key];
+            if ([entry[@"messageAliases"] isKindOfClass:NSArray.class]) for (id alias in entry[@"messageAliases"]) if (XStr(alias).length) [keys addObject:alias];
+            for (NSString *value in keys) keyCounts[value]=@([keyCounts[value] integerValue]+1);
+        }
         for (NSDictionary *e in hist) {
             NSString *content = XStr(e[@"content"]);
             if (!content.length) continue;
             double ts = XDbl(e[@"timestamp"]);
             JGPTTimeRef *t = [JGPTTimeSemantics timeRefForEntry:e];
-            // 时间过滤
-            if ((backends & JGPTSearchBackendTime) && timeRange.anchor > 0 && timeRange.precision != JGPTTimePrecisionUnknown) {
-                // 粗粒度：把 timeRange 放大到它所属“天”区间 ± 容差再比（不精确到秒误杀）
-                if (ts > 0) {
-                    double lo = timeRange.anchor - 86400 * 2; // 宽松下界
-                    double hi = timeRange.anchor + 86400 * 2; // 宽松上界
-                    if (ts < lo || ts > hi) continue;
-                }
-            }
+            if (period && !XMSearchContains(period, ts)) continue;
             JGPTSearchResult *r = [JGPTSearchResult new];
             r.kind = @"message"; r.chatID = self.chatID; r.content = content;
-            r.sourceIds = e[@"messageKey"] ? @[(NSString *)e[@"messageKey"]] : @[];
+            NSString *key=XStr(e[@"messageKey"]);
+            r.sourceIds = key.length ? @[key] : @[];
+            if ([e[@"directionVerified"] isEqual:@YES]) r.subjectID=XStr(e[@"senderID"]);
             r.time = t; r.confidence = 1.0; // 原文=事实源
-            r.sourceVerified = YES;          // 原文本就在库里
+            r.sourceVerified = key.length && [keyCounts[key] integerValue]==1;
+            if (!r.sourceVerified) r.disambiguation=@"原文 ID 缺失或不唯一";
             if (backends & JGPTSearchBackendKeyword) {
                 r.relevance = MIN(1.0, (double)XMKeywordHits(content, query) * 0.2);
             } else {
                 r.relevance = 0.5; // 纯时间命中给个中位分
+            }
+            if ((backends & JGPTSearchBackendKeyword) && r.relevance <= 0) {
+                if (!(backends & JGPTSearchBackendTime) || !period) continue;
+                r.relevance = 0.1; // 有明确时间命中时允许纯时间召回
             }
             if (ts == 0) { r.disambiguation = @"该消息无时间戳（时间未知），按序号排序"; }
             [out addObject:r];
@@ -111,28 +134,25 @@ static NSInteger XMKeywordHits(NSString *content, NSString *query) {
             JGPTSearchResult *r = [JGPTSearchResult new];
             r.kind = @"memory"; r.chatID = self.chatID; r.content = m.content;
             r.sourceIds = m.sourceMessageIds ?: @[];
-            r.memoryType = m.type;
+            r.memoryType = m.type; r.subjectID=m.subjectID;
             r.memoryId = m.memoryId; // P4.3.2：memory-kind 稳定身份（来自 JGPTMemoryItem.memoryId）
             r.confidence = m.confidence;
             // 时间：优先 occurredAt（=eventTimeStart），缺失则 unknown
-            r.time = (m.occurredAt > 0)
+            r.time = m.eventTimeRef.count ? [JGPTTimeRef refFromDictionary:m.eventTimeRef] : (m.occurredAt > 0)
                 ? ({ JGPTTimeRef *rr=[JGPTTimeRef new]; rr.anchor=m.occurredAt; rr.precision=JGPTTimePrecisionDay; rr.source=JGPTTimeSourceInferred; rr.confidence=m.confidence; rr.timezone=@"Asia/Shanghai"; rr; })
                 : [JGPTTimeRef unknown];
             // 原文回溯：验证 sourceMessageIds 是否真实存在
-            BOOL verified = NO;
-            if (m.sourceMessageIds.count) {
-                NSArray *found = [store historyEntriesForMessageKeys:m.sourceMessageIds chat:self.chatID];
-                verified = (found.count > 0);
-                if (!verified) r.disambiguation = @"来源消息 ID 在库里不存在（无法回溯原文），谨慎采信";
-            }
+            BOOL verified = [store hasCompleteSourcesForItem:m];
+            if (!verified) r.disambiguation = @"来源消息缺失或身份不唯一（无法完整回溯原文）";
             r.sourceVerified = verified;
-            // 时间过滤
-            if (timeRange.anchor > 0 && timeRange.precision != JGPTTimePrecisionUnknown && r.time.anchor > 0) {
-                if (r.time.anchor < timeRange.anchor - 86400*30 || r.time.anchor > timeRange.anchor + 86400*30) continue;
+            if (period) {
+                NSDateInterval *eventPeriod = XMSearchInterval(r.time);
+                if (!eventPeriod || eventPeriod.startDate.timeIntervalSince1970 >= period.endDate.timeIntervalSince1970 || eventPeriod.endDate.timeIntervalSince1970 <= period.startDate.timeIntervalSince1970) continue;
             }
             r.relevance = MIN(1.0, (backends & JGPTSearchBackendKeyword)
-                              ? XMKeywordHits(m.content, query) * 0.2 + m.confidence * 0.3
+                              ? XMKeywordHits(m.content, query) > 0 ? XMKeywordHits(m.content, query) * 0.2 + m.confidence * 0.3 : 0
                               : m.confidence * 0.5);
+            if ((backends & JGPTSearchBackendKeyword) && r.relevance <= 0) continue;
             [out addObject:r];
         }
     }
@@ -157,7 +177,7 @@ static NSInteger XMKeywordHits(NSString *content, NSString *query) {
     NSInteger used = 0;
     for (JGPTSearchResult *r in results) {
         // 过滤：过期 / 未验证来源 / 低置信推断，避免把无关或不确定材料塞进上下文
-        if (r.isStale || (!r.sourceVerified && [r.kind isEqualToString:@"memory"])) continue;
+        if (r.relevance <= 0 || r.isStale || !r.sourceVerified) continue;
         if ([r.kind isEqualToString:@"memory"] && r.confidence < 0.4) continue; // 低置信推断不进上下文
         JGPTContextCandidate *c = [JGPTContextCandidate new];
         c.result = r;

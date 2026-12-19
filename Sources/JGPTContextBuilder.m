@@ -225,6 +225,8 @@ static NSString *XMFormatHistoryLines(NSArray<NSDictionary *> *lines) {
     for (NSDictionary *m in lines) {
         NSString *role = [XMStr(m[@"role"]) isEqualToString:@"assistant"] ? @"我" : @"对方";
         NSString *text = XMStr(m[@"content"]);
+        NSString *sender=XMStr(m[@"senderID"]);
+        if ([m[@"directionVerified"] isEqual:@YES] && sender.length) role=[NSString stringWithFormat:@"%@（发送者ID:%@）",[role isEqual:@"我"] ? @"我" : @"其他发言人",sender];
         // 图片消息：如果历史条目里有 imageRef，把存档后的 AI 描述拼到该行后面，
         // 让分析模块知道"这里有一张图，图里是 xxx"
         NSString *imageRef = XMStr(m[@"imageRef"]);
@@ -373,6 +375,7 @@ static NSArray<NSDictionary *> *XMHistoryBeforeMessage(JGPTMemoryStore *store, N
         NSMutableArray *facts = [NSMutableArray array];
         NSMutableArray *inferences = [NSMutableArray array];
         for (JGPTMemoryItem *m in active) {
+            if (![store hasCompleteSourcesForItem:m]) continue;
             if (m.isModelInference) [inferences addObject:m];
             else [facts addObject:m];
         }
@@ -526,6 +529,7 @@ static NSArray<NSDictionary *> *XMHistoryBeforeMessage(JGPTMemoryStore *store, N
             if (!r) continue;
             // P4.3.2 定向修复：按 kind 分选去重键，message 与 memory 是不同数据层，绝不互相去重。
             BOOL isMemory = [r.kind isEqualToString:@"memory"];
+            if (r.isStale || !r.sourceVerified) continue;
             NSString *stableKey = isMemory ? r.memoryId : (r.sourceIds.firstObject ?: @"");
 
             if (anchored && !isMemory && ![eligibleKeys containsObject:stableKey]) continue;

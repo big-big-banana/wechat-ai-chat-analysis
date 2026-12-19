@@ -8,6 +8,8 @@
 #import "JGPTEngine.h"
 #import "JGPTModels.h"
 #import "JGPTMemoryStore.h"
+#import "JGPTHistoryExporter.h"
+#import "JGPTMemoryBackfill.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -780,6 +782,63 @@ static void XMRemoveQuickAssistantButton(void) {
     XMQuickAssistantItem = nil;
 }
 
+// 接入页面只观察实际任务状态；关闭页面不会停止后台整理。
+@interface XMConnectionProgressVC : UIViewController
+@property(nonatomic,copy) NSString *contactName;
+@property(nonatomic,copy) NSDictionary *(^snapshot)(void);
+@property(nonatomic,copy) void (^retry)(void);
+@property(nonatomic,copy) BOOL (^disconnect)(void);
+@property(nonatomic,strong) UILabel *stageLabel, *historyLabel, *memoryLabel, *detailLabel;
+@property(nonatomic,strong) UIProgressView *progressBar;
+@property(nonatomic,strong) UIActivityIndicatorView *spinner;
+@property(nonatomic,strong) UIButton *retryButton;
+@property(nonatomic,strong) NSTimer *timer;
+@end
+@implementation XMConnectionProgressVC
+- (UILabel *)label:(CGFloat)size bold:(BOOL)bold {
+    UILabel *label=[UILabel new]; label.numberOfLines=0; label.font=bold ? [UIFont boldSystemFontOfSize:size] : [UIFont systemFontOfSize:size]; label.textColor=UIColor.labelColor; return label;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad]; self.title=@"AI 接入进度"; self.view.backgroundColor=UIColor.systemBackgroundColor;
+    self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithTitle:@"后台继续" style:UIBarButtonItemStyleDone target:self action:@selector(close)];
+    UIScrollView *scroll=[UIScrollView new]; scroll.translatesAutoresizingMaskIntoConstraints=NO; [self.view addSubview:scroll];
+    UIStackView *stack=[UIStackView new]; stack.axis=UILayoutConstraintAxisVertical; stack.spacing=18; stack.translatesAutoresizingMaskIntoConstraints=NO; [scroll addSubview:stack];
+    UILayoutGuide *safe=self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[[scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],[scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],[scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],[scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],[stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:24],[stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24],[stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:24],[stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-24],[stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-48]]];
+    UILabel *name=[self label:24 bold:YES]; name.text=self.contactName ?: @"联系人"; [stack addArrangedSubview:name];
+    _stageLabel=[self label:19 bold:YES]; _historyLabel=[self label:16 bold:NO]; _memoryLabel=[self label:16 bold:NO]; _detailLabel=[self label:15 bold:NO]; _detailLabel.textColor=UIColor.secondaryLabelColor;
+    _spinner=[[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium]; _spinner.hidesWhenStopped=YES;
+    UIStackView *header=[[UIStackView alloc] initWithArrangedSubviews:@[_spinner,_stageLabel]]; header.axis=UILayoutConstraintAxisHorizontal; header.spacing=10; header.alignment=UIStackViewAlignmentCenter;
+    [_spinner setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [stack addArrangedSubview:header]; [stack addArrangedSubview:_historyLabel]; [stack addArrangedSubview:_memoryLabel];
+    _progressBar=[UIProgressView new]; [stack addArrangedSubview:_progressBar]; [stack addArrangedSubview:_detailLabel];
+    _retryButton=[UIButton buttonWithType:UIButtonTypeSystem]; [_retryButton setTitle:@"立即重试" forState:UIControlStateNormal]; [_retryButton addTarget:self action:@selector(retryTapped) forControlEvents:UIControlEventTouchUpInside]; [stack addArrangedSubview:_retryButton];
+    UIButton *stop=[UIButton buttonWithType:UIButtonTypeSystem]; [stop setTitle:@"取消接入" forState:UIControlStateNormal]; [stop setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal]; [stop addTarget:self action:@selector(disconnectTapped) forControlEvents:UIControlEventTouchUpInside]; [stack addArrangedSubview:stop];
+    [self refresh];
+}
+- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self refresh]; __weak typeof(self) weakSelf=self; self.timer=[NSTimer scheduledTimerWithTimeInterval:0.75 repeats:YES block:^(__unused NSTimer *timer){ [weakSelf refresh]; }]; }
+- (void)viewWillDisappear:(BOOL)animated { [super viewWillDisappear:animated]; [self.timer invalidate]; self.timer=nil; }
+- (void)dealloc { [_timer invalidate]; }
+- (void)refresh {
+    NSDictionary *info=self.snapshot ? self.snapshot() : @{};
+    self.stageLabel.text=info[@"title"] ?: @"等待接入";
+    self.historyLabel.text=info[@"history"] ?: @"正在准备读取聊天…";
+    self.memoryLabel.text=info[@"memory"] ?: @"等待记忆整理";
+    self.detailLabel.text=info[@"detail"] ?: @"可以关闭页面，微信运行期间会继续处理。";
+    self.progressBar.hidden=![info[@"determinate"] boolValue]; self.progressBar.progress=[info[@"fraction"] floatValue];
+    self.retryButton.hidden=![info[@"retry"] boolValue];
+    if ([info[@"busy"] boolValue]) [self.spinner startAnimating]; else [self.spinner stopAnimating];
+}
+- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)retryTapped { if (self.retry) self.retry(); [self refresh]; }
+- (void)disconnectTapped {
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"取消 AI 接入？" message:@"停止自动同步和整理，已保存的记忆会保留。" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"继续接入" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消接入" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action){ if (self.disconnect && self.disconnect()) [self close]; else [JGPTCommon toast:@"取消接入失败，请检查当前账号" in:self.view]; }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+@end
+
 @implementation JGPTChatCard
 
 + (void)openQuickAssistant:(UIBarButtonItem *)sender {
@@ -819,6 +878,122 @@ static void XMRemoveQuickAssistantButton(void) {
     item.rightBarButtonItems = buttons;
 }
 
+// 联系人接入与自动回复独立；任务只在微信进程运行时调度。
+static __weak UIViewController *XMConnectOwner;
+static UIBarButtonItem *XMConnectButton;
+static NSString *XMConnectChat;
+static NSMutableSet *XMConnectedSynced;
+static void XMRemoveConnectButton(void) {
+    UINavigationItem *item = XMConnectOwner.navigationItem;
+    NSMutableArray *buttons = [item.rightBarButtonItems mutableCopy];
+    if (XMConnectButton && [buttons containsObject:XMConnectButton]) { [buttons removeObject:XMConnectButton]; item.rightBarButtonItems = buttons; }
+    XMConnectOwner = nil; XMConnectButton = nil; XMConnectChat = nil;
+}
+static NSMutableDictionary *XMConnectionSync;
+static NSString *XMPreferredChat;
+static NSString *XMConnectionKey(NSString *account, NSString *base, NSString *chat) {
+    return [NSString stringWithFormat:@"%@|%@|%@",account ?: @"",base ?: @"",chat ?: @""];
+}
+static void XMRunConnectedMemory(void) {
+    static BOOL exporting; static NSUInteger cursor;
+    if (!XMConnectedSynced) XMConnectedSynced = [NSMutableSet set];
+    if (!XMConnectionSync) XMConnectionSync=[NSMutableDictionary dictionary];
+    JGPTConfig *c = JGPTConfig.shared; NSString *account = [JGPTWeChat.shared selfWxid];
+    if (!c.enabled || !c.memoryEnabled || !account.length || !c.apiKey.length) return;
+    NSArray *chats = [JGPTAssistantStore.shared externalChatIDsForEndpoint:c.resolvedBase account:account];
+    if (!chats.count) return;
+    NSString *chat = [chats containsObject:XMPreferredChat ?: @""] ? XMPreferredChat : chats[cursor++ % chats.count];
+    NSString *key = XMConnectionKey(account,c.resolvedBase,chat);
+    if (![XMConnectedSynced containsObject:key]) {
+        if (exporting) return;
+        XMPreferredChat=nil; exporting = YES;
+        NSString *base = c.resolvedBase; NSUInteger grant = JGPTAssistantStore.shared.authorizationGeneration;
+        BOOL (^guard)(void) = ^BOOL{ return c.enabled && c.memoryEnabled && [account isEqual:[JGPTWeChat.shared selfWxid]] && [base isEqual:c.resolvedBase] && grant == JGPTAssistantStore.shared.authorizationGeneration && [c isAIConnected:chat]; };
+        XMConnectionSync[key]=@{@"state":@"syncing",@"fetched":@0,@"inserted":@0};
+        [JGPTHistoryExporter exportChat:chat fromTime:0 toTime:0 guard:guard progress:^(NSString *cid, NSArray *entries, NSInteger fetched, NSInteger inserted) {
+            dispatch_async(dispatch_get_main_queue(), ^{ if (!guard()) return; NSDictionary *old=XMConnectionSync[key]; XMConnectionSync[key]=@{@"state":@"syncing",@"fetched":@([old[@"fetched"] integerValue]+fetched),@"inserted":@([old[@"inserted"] integerValue]+inserted)}; });
+        } completion:^(NSString *cid, NSInteger inserted, NSInteger skipped, NSInteger fetched, BOOL finished, BOOL cancelled) {
+            exporting = NO;
+            if (!guard()) { XMConnectionSync[key]=@{@"state":@"interrupted"}; return; }
+            if (cancelled || (!finished && !fetched)) { XMConnectionSync[key]=@{@"state":@"error",@"fetched":@(fetched),@"inserted":@(inserted)}; return; }
+            XMConnectionSync[key]=@{@"state":finished ? @"synced" : @"partial",@"fetched":@(fetched),@"inserted":@(inserted)};
+            [XMConnectedSynced addObject:key]; dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{ [JGPTMemoryBackfill.shared extractNextAutomaticBatchForChat:chat]; });
+        }];
+    } else { XMPreferredChat=nil; dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{ [JGPTMemoryBackfill.shared extractNextAutomaticBatchForChat:chat]; }); }
+}
+static NSDictionary *XMConnectionSnapshot(NSString *account, NSString *base, NSString *chat) {
+    JGPTConfig *c=JGPTConfig.shared;
+    if (![account isEqual:[JGPTWeChat.shared selfWxid]] || ![base isEqual:c.resolvedBase] || ![c isAIConnected:chat]) return @{@"title":@"接入已停止",@"detail":@"当前账号、模型接口或接入授权已经变更。"};
+    NSString *key=XMConnectionKey(account,base,chat); NSDictionary *sync=XMConnectionSync[key] ?: @{};
+    NSInteger stored=[JGPTHistoryExporter storedCountFor:chat]; NSUInteger count=[JGPTMemoryStore.shared itemsForChatID:chat].count;
+    NSString *syncState=sync[@"state"] ?: @"queued";
+    NSString *history=[NSString stringWithFormat:@"聊天同步：已读取 %@ 条 · 新增 %@ 条\n本机已存 %ld 条",sync[@"fetched"] ?: @0,sync[@"inserted"] ?: @0,(long)stored];
+    NSMutableDictionary *out=[@{@"history":history,@"memory":[NSString stringWithFormat:@"已保存记忆 %lu 条",(unsigned long)count]} mutableCopy];
+    if (!c.enabled || !c.memoryEnabled || !c.apiKey.length) { out[@"title"]=@"等待模型或插件设置"; out[@"detail"]=@"请确认插件与记忆功能已开启，并配置有效模型 Key。"; out[@"retry"]=@YES; return out; }
+    if (![XMConnectedSynced containsObject:key]) {
+        BOOL failed=[syncState isEqual:@"error"] || [syncState isEqual:@"interrupted"];
+        out[@"title"]=failed ? @"聊天同步未完成" : [syncState isEqual:@"syncing"] ? @"第 1 步 · 正在读取聊天" : @"第 1 步 · 等待同步";
+        out[@"detail"]=failed ? @"微信历史读取接口暂不可用或任务已中断。请重试；已保存数据会保留。" : @"微信未提供历史总条数，实时显示已读取条数。可以关闭页面，任务会继续。";
+        out[@"busy"]=@(!failed); out[@"retry"]=@(failed); return out;
+    }
+    NSDictionary *memory=[JGPTMemoryBackfill.shared automaticProgressForChat:chat]; NSString *state=memory[@"state"] ?: @"waiting";
+    NSInteger done=[memory[@"done"] integerValue], total=[memory[@"total"] integerValue], batch=[memory[@"batch"] integerValue];
+    BOOL error=[state isEqual:@"error"] || [state isEqual:@"blocked"], complete=[state isEqual:@"complete"];
+    out[@"title"]=error ? @"第 2 步 · 整理遇到问题" : complete ? (stored ? @"已接入 · 等待新消息" : @"已接入 · 暂未读取到聊天") : @"第 2 步 · 正在整理记忆";
+    if (total>0) { out[@"memory"]=[NSString stringWithFormat:@"已整理 %ld / %ld 条聊天（本批 %ld 条）\n已保存记忆 %lu 条",(long)done,(long)total,(long)batch,(unsigned long)count]; out[@"determinate"]=@YES; out[@"fraction"]=@((double)MAX(0,MIN(done,total))/total); }
+    NSString *detail=memory[@"detail"] ?: @"等待自动整理任务调度。";
+    if ([syncState isEqual:@"partial"]) detail=[@"本次历史读取达到上限，当前仅整理已读取部分。\n" stringByAppendingString:detail];
+    if ([sync[@"fetched"] integerValue]==0) detail=[@"本次历史读取未返回消息。\n" stringByAppendingString:detail];
+    NSTimeInterval updated=[JGPTMemoryBackfill.shared automaticUpdatedAtForChat:chat];
+    if (updated>0) detail=[detail stringByAppendingFormat:@"\n最近整理：%@",[NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:updated] dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle]];
+    out[@"detail"]=detail; out[@"busy"]=@(!error && !complete); out[@"retry"]=@(error || [sync[@"fetched"] integerValue]==0); return out;
+}
++ (void)toggleAIConnection:(UIBarButtonItem *)sender {
+    UIViewController *vc = XMConnectOwner; NSString *chat = XMConnectChat;
+    if (!vc || sender != XMConnectButton) return;
+    if (![chat isEqual:[JGPTWeChat.shared chatIDFromController:vc]]) {
+        UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"暂时无法确认联系人" message:@"请退出联系人详情后重新进入，再点击接入 AI。" preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]]; [vc presentViewController:alert animated:YES completion:nil]; return;
+    }
+    JGPTConfig *c=JGPTConfig.shared; NSString *account=[JGPTWeChat.shared selfWxid], *base=c.resolvedBase; NSString *key=XMConnectionKey(account,base,chat);
+    if (![c isAIConnected:chat]) {
+        NSString *failure=nil;
+        if (!c.apiKey.length) failure=@"请先配置 AI 模型接口和 Key。";
+        else if (![c setAIConnected:YES chat:chat]) failure=@"接入设置保存失败，请检查模型接口与微信账号。";
+        if (failure) { UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"无法接入 AI" message:failure preferredStyle:UIAlertControllerStyleAlert]; [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]]; [vc presentViewController:alert animated:YES completion:nil]; return; }
+        c.memoryEnabled=YES; c.enabled=YES; [XMConnectedSynced removeObject:key]; [XMConnectionSync removeObjectForKey:key];
+    }
+    XMConnectionProgressVC *page=[XMConnectionProgressVC new]; page.contactName=[JGPTWeChat.shared displayNameFor:chat];
+    page.snapshot=^NSDictionary *{ return XMConnectionSnapshot(account,base,chat); };
+    page.retry=^{ if (![account isEqual:[JGPTWeChat.shared selfWxid]] || ![base isEqual:c.resolvedBase] || ![c isAIConnected:chat]) return; NSDictionary *sync=XMConnectionSync[key]; if ([sync[@"fetched"] integerValue]==0) [XMConnectedSynced removeObject:key]; XMPreferredChat=chat; XMRunConnectedMemory(); };
+    page.disconnect=^BOOL{ if (![account isEqual:[JGPTWeChat.shared selfWxid]] || ![base isEqual:c.resolvedBase] || ![c setAIConnected:NO chat:chat]) return NO; [XMConnectedSynced removeObject:key]; [XMConnectionSync removeObjectForKey:key]; [JGPTMemoryBackfill.shared cancelForChat:chat]; return YES; };
+    sender.title=@"AI 接入进度";
+    UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:page]; nav.modalPresentationStyle=UIModalPresentationFormSheet;
+    [vc presentViewController:nav animated:YES completion:^{ XMPreferredChat=chat; XMRunConnectedMemory(); }];
+}
++ (BOOL)ensureContactConnection {
+    for (UIViewController *vc in XMAllControllers()) {
+        if (!XMInfoPageUsable(vc) || !XMIsInfoPage(vc) || !XMOnScreen(vc) || vc.navigationController.topViewController != vc) continue;
+        NSString *chat = [JGPTWeChat.shared chatIDFromController:vc];
+        if (!chat.length || [chat isEqual:[JGPTWeChat.shared selfWxid]] || ![JGPTWeChat.shared contactFor:chat]) continue;
+        if (XMConnectOwner != vc || ![XMConnectChat isEqual:chat]) XMRemoveConnectButton();
+        if (!XMConnectButton) {
+            XMConnectOwner = vc; XMConnectChat = [chat copy];
+            XMConnectButton = [[UIBarButtonItem alloc] initWithTitle:@"接入 AI" style:UIBarButtonItemStylePlain target:self action:@selector(toggleAIConnection:)];
+            XMConnectButton.accessibilityIdentifier = @"jgpt.contact.connect";
+        }
+        BOOL connected = [JGPTConfig.shared isAIConnected:chat];
+        NSUInteger count = [JGPTMemoryStore.shared itemsForChatID:chat].count;
+        XMConnectButton.title = connected ? [NSString stringWithFormat:@"AI 进度 · %lu",(unsigned long)count] : @"接入 AI";
+        NSTimeInterval updated = [JGPTMemoryBackfill.shared automaticUpdatedAtForChat:chat];
+        XMConnectButton.accessibilityLabel = connected ? [NSString stringWithFormat:@"AI 已接入，%lu 条记忆，%@，点击查看接入进度",(unsigned long)count,updated > 0 ? [NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:updated] dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterShortStyle] : @"等待整理"] : @"接入 AI，自动同步聊天并使用模型整理记忆";
+        NSMutableArray *buttons = [vc.navigationItem.rightBarButtonItems mutableCopy] ?: [NSMutableArray array];
+        if (![buttons containsObject:XMConnectButton]) { [buttons addObject:XMConnectButton]; vc.navigationItem.rightBarButtonItems = buttons; }
+        return YES;
+    }
+    XMRemoveConnectButton(); return NO;
+}
+
 + (void)install {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -831,6 +1006,8 @@ static void XMRemoveQuickAssistantButton(void) {
             @autoreleasepool { [self tick]; }
         }];
         [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+        NSTimer *memoryTimer = [NSTimer timerWithTimeInterval:15 repeats:YES block:^(NSTimer *timer) { XMRunConnectedMemory(); }];
+        [[NSRunLoop mainRunLoop] addTimer:memoryTimer forMode:NSRunLoopCommonModes];
         [self tick];
     });
 }
@@ -872,6 +1049,11 @@ static void XMRemoveQuickAssistantButton(void) {
         XMStripLegacyTitleViews();
 
         if (XMHasBlockingModal()) {
+            [self hideAllBars];
+            [[JGPTAssistantPanel sharedPanel] detachNavBarButton];
+            return;
+        }
+        if ([self ensureContactConnection]) {
             [self hideAllBars];
             [[JGPTAssistantPanel sharedPanel] detachNavBarButton];
             return;

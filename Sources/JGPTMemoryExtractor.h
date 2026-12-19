@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "JGPTModels.h"
+#import "JGPTConfig.h"
 
 // 记忆提取器：从一段新增对话里找出「值得长期记住」的候选（人物/事件/偏好/承诺/状态变化/推断）。
 // 只产出候选（NSArray<JGPTMemoryItem *>），不直接写数据库 —— 是否入库、和已有记忆怎么冲突，
@@ -13,6 +14,11 @@
 + (void)extractFromTranscript:(NSArray<NSDictionary *> *)transcript
                        chatID:(NSString *)chatID
                      existing:(NSArray<JGPTMemoryItem *> *)existingActiveMemories
+                   completion:(void (^)(NSArray<JGPTMemoryItem *> *candidates, NSError *error))completion;
+
++ (void)extractFromTranscript:(NSArray<NSDictionary *> *)transcript chatID:(NSString *)chatID
+                     existing:(NSArray<JGPTMemoryItem *> *)existingActiveMemories
+                        guard:(JGPTRequestGuard)guard
                    completion:(void (^)(NSArray<JGPTMemoryItem *> *candidates, NSError *error))completion;
 
 @end

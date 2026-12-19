@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import "JGPTConfig.h"
 
 typedef void (^JGPTStreamDelta)(NSString *delta, NSString *accumulated);
 typedef void (^JGPTStreamDone)(NSString *accumulated, NSError *error);
@@ -27,6 +28,13 @@ typedef void (^JGPTStreamDone)(NSString *accumulated, NSError *error);
                       maxTokens:(NSInteger)maxTokens
                         onDelta:(JGPTStreamDelta)onDelta
                        onFinish:(JGPTStreamDone)onFinish;
+
++ (instancetype)startWithSystem:(NSString *)system user:(NSString *)user laneName:(NSString *)lane
+                    temperature:(double)temperature maxTokens:(NSInteger)maxTokens guard:(JGPTRequestGuard)guard
+                        onDelta:(JGPTStreamDelta)onDelta onFinish:(JGPTStreamDone)onFinish;
++ (instancetype)startWithMessages:(NSArray<NSDictionary<NSString *, NSString *> *> *)messages
+                         laneName:(NSString *)lane guard:(JGPTRequestGuard)guard
+                          onDelta:(JGPTStreamDelta)onDelta onFinish:(JGPTStreamDone)onFinish;
 
 - (void)cancel;
 

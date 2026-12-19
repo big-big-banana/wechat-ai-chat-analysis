@@ -21,6 +21,8 @@ FOUNDATION_EXPORT NSString * const JGPTDefaultModel;
 FOUNDATION_EXPORT NSString * const JGPTDefaultVideoModel;
 FOUNDATION_EXPORT NSString * const JGPTDefaultImageModel;
 
+typedef BOOL (^JGPTRequestGuard)(void);
+
 @interface JGPTConfig : NSObject
 
 + (instancetype)shared;
@@ -50,6 +52,11 @@ FOUNDATION_EXPORT NSString * const JGPTDefaultImageModel;
 @property (nonatomic, assign) JGPTThinkingMode thinkingMode;
 
 - (NSString *)resolvedBase;
+// 捕获当前账户、明确外发授权、配置与授权世代，撤权或切换账号后旧任务失效。
+- (JGPTRequestGuard)externalGuardForChat:(NSString *)chat memory:(BOOL)memory;
+- (NSUInteger)requestGeneration;
+- (BOOL)isAIConnected:(NSString *)chat;
+- (BOOL)setAIConnected:(BOOL)connected chat:(NSString *)chat;
 // 当前线路是否需要 Key / 是否支持画图视频
 - (BOOL)currentNeedsKey;
 - (BOOL)currentSupportsMedia;

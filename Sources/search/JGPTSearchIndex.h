@@ -15,6 +15,7 @@
 @interface JGPTSearchResult : NSObject
 @property (nonatomic, copy) NSString *kind;            // "message" / "memory"
 @property (nonatomic, copy) NSString *chatID;
+@property (nonatomic, copy) NSString *subjectID;      // 已验证的原文发送者或记忆主体，未知为空
 @property (nonatomic, copy) NSString *content;          // 原文 或 记忆内容
 @property (nonatomic, copy) NSArray<NSString *> *sourceIds;   // messageKey(s) / memoryId
 // P4.3.2：结构化记忆的 UUID 身份（仅 memory-kind 填写，来自 JGPTMemoryItem.memoryId）。

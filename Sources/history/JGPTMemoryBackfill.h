@@ -38,6 +38,12 @@ typedef void (^JGPTBackfillFinishBlock)(NSString *chat, NSDictionary *progressIn
 
 + (instancetype)shared;
 
+// 自动模式只处理一个有界批次，与手动回填各自保留进度。
+- (void)extractNextAutomaticBatchForChat:(NSString *)chat;
+- (NSTimeInterval)automaticUpdatedAtForChat:(NSString *)chat;
+// 真实批次状态与持久化水位，仅供接入进度界面读取。
+- (NSDictionary *)automaticProgressForChat:(NSString *)chat;
+
 // 查询某会话的当前回填状态（idle / running / paused / cancelled + 水位）
 - (JGPTBackfillState)stateForChat:(NSString *)chat;
 // 已回填到第几条历史（游标），-1 表示尚未开始

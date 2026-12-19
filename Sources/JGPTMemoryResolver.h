@@ -8,6 +8,10 @@
 //  - 冲突（同一类型同一主题，说法相反）不静默覆盖，标 disputed，保留两版
 //  - 替代（同一类型同一主题，说法一致但更新/更精确）：旧版标 superseded 保留，不删
 @interface JGPTMemoryResolver : NSObject
+// 校验模型候选的操作分类及完整主要来源。nil 表示候选不满足证据契约。
++ (NSDictionary *)verifiedPrimaryEvidenceForCandidate:(NSDictionary *)candidate transcript:(NSArray<NSDictionary *> *)transcript;
+
++ (NSArray<JGPTMemoryOp *> *)resolveCandidates:(NSArray<JGPTMemoryItem *> *)candidates relatedMemories:(NSArray<JGPTMemoryItem *> *)related;
 
 + (NSArray<JGPTMemoryOp *> *)resolveCandidate:(JGPTMemoryItem *)candidate
                                relatedMemories:(NSArray<JGPTMemoryItem *> *)related;

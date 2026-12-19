@@ -1,5 +1,8 @@
 #import "JGPTConfig.h"
 #import "JGPTCommon.h"
+#import "JGPTWeChat.h"
+#import "JGPTAssistantStore.h"
+#import "JGPTMemoryStore.h"
 
 NSString * const JGPTDefaultBase = @"https://api.openai.com/v1";
 NSString * const JGPTDefaultModel = @"gpt-4o-mini";
@@ -13,6 +16,7 @@ static NSString * const kUsagePrefix = @"xb.usage.";
 
 @interface JGPTConfig ()
 @property (nonatomic, strong) NSUserDefaults *defaults;
+@property (atomic) NSUInteger guardGeneration;
 @end
 
 @implementation JGPTConfig
@@ -98,14 +102,14 @@ static NSString * const kUsagePrefix = @"xb.usage.";
 #pragma mark - 基础
 
 - (BOOL)enabled { return [self.defaults boolForKey:@"xb.enabled"]; }
-- (void)setEnabled:(BOOL)v { [self.defaults setBool:v forKey:@"xb.enabled"]; }
+- (void)setEnabled:(BOOL)v { @synchronized(self) {  [self.defaults setBool:v forKey:@"xb.enabled"];  self.guardGeneration++; } }
 
 #pragma mark - 接口
 
 - (JGPTApiPreset)apiPreset { return [self.defaults integerForKey:@"xb.apiPreset"]; }
-- (void)setApiPreset:(JGPTApiPreset)v { [self.defaults setInteger:v forKey:@"xb.apiPreset"]; }
+- (void)setApiPreset:(JGPTApiPreset)v { @synchronized(self) {  [self.defaults setInteger:v forKey:@"xb.apiPreset"];  self.guardGeneration++; } }
 - (NSString *)customBase { return [self.defaults stringForKey:@"xb.customBase"] ?: @""; }
-- (void)setCustomBase:(NSString *)v { [self.defaults setObject:v ?: @"" forKey:@"xb.customBase"]; }
+- (void)setCustomBase:(NSString *)v { @synchronized(self) {  [self.defaults setObject:v ?: @"" forKey:@"xb.customBase"];  self.guardGeneration++; } }
 - (NSString *)apiKey { return [self.defaults stringForKey:@"xb.apiKey"] ?: @""; }
 - (void)setApiKey:(NSString *)v { [self.defaults setObject:v ?: @"" forKey:@"xb.apiKey"]; }
 - (NSString *)apiKeysExtra { return [self.defaults stringForKey:@"xb.apiKeysExtra"] ?: @""; }
@@ -129,6 +133,37 @@ static NSString * const kUsagePrefix = @"xb.usage.";
 - (void)setContextBudget:(NSInteger)v { [self.defaults setInteger:v forKey:@"xb.ctxBudget"]; }
 - (JGPTThinkingMode)thinkingMode { return [self.defaults integerForKey:@"xb.thinking"]; }
 - (void)setThinkingMode:(JGPTThinkingMode)v { [self.defaults setInteger:v forKey:@"xb.thinking"]; }
+
+- (NSUInteger)requestGeneration { return self.guardGeneration; }
+
+- (BOOL)isAIConnected:(NSString *)chat {
+    if (!chat.length) return NO;
+    return [[JGPTAssistantStore.shared externalChatIDsForEndpoint:self.resolvedBase account:[JGPTWeChat.shared selfWxid]] containsObject:chat];
+}
+- (BOOL)setAIConnected:(BOOL)connected chat:(NSString *)chat {
+    NSString *base = self.resolvedBase;
+    NSURLComponents *url = [NSURLComponents componentsWithString:base];
+    if (connected && (![url.scheme.lowercaseString isEqual:@"https"] || !url.host.length || url.user || url.password || url.query || url.fragment)) return NO;
+    return [JGPTAssistantStore.shared setConnected:connected chat:chat endpoint:base account:[JGPTWeChat.shared selfWxid]];
+}
+
+- (JGPTRequestGuard)externalGuardForChat:(NSString *)chat memory:(BOOL)memory {
+    NSString *account = [JGPTWeChat.shared selfWxid], *base = self.resolvedBase;
+    NSUInteger configVersion = self.requestGeneration, grantVersion = JGPTAssistantStore.shared.authorizationGeneration;
+    return [^BOOL{
+        @synchronized(self) {
+            if (!account.length || !chat.length || !base.length || !self.enabled || configVersion != self.requestGeneration || ![base isEqual:self.resolvedBase] || ![account isEqual:[JGPTWeChat.shared selfWxid]]) return NO;
+            if (memory && (!self.memoryEnabled || ![self isMemoryExtractAllowed:chat])) return NO;
+            // 旧记录没有可证明的账户归属，或会话历史混合了多个账户时，禁止整包外发。
+            // 保留原记录；后续阶段按证据逐条隔离后才能解除此限制。
+            if ([JGPTMemoryStore.shared historyHasUnverifiedAccountForChat:chat account:account]) return NO;
+            if (grantVersion != JGPTAssistantStore.shared.authorizationGeneration) return NO;
+            NSURLComponents *url = [NSURLComponents componentsWithString:base];
+            if (![url.scheme.lowercaseString isEqual:@"https"] || !url.host.length || url.user || url.password || url.query || url.fragment) return NO;
+            return [[JGPTAssistantStore.shared externalChatIDsForEndpoint:base account:account] containsObject:chat];
+        }
+    } copy];
+}
 
 - (NSString *)resolvedBase {
     switch (self.apiPreset) {
@@ -175,7 +210,7 @@ static NSString * const kUsagePrefix = @"xb.usage.";
 - (BOOL)replyAllFriends { return [self.defaults boolForKey:@"xb.replyAll"]; }
 - (void)setReplyAllFriends:(BOOL)v { [self.defaults setBool:v forKey:@"xb.replyAll"]; }
 - (BOOL)memoryEnabled { return [self.defaults boolForKey:@"xb.memoryEnabled"]; }
-- (void)setMemoryEnabled:(BOOL)v { [self.defaults setBool:v forKey:@"xb.memoryEnabled"]; }
+- (void)setMemoryEnabled:(BOOL)v { @synchronized(self) {  [self.defaults setBool:v forKey:@"xb.memoryEnabled"];  self.guardGeneration++; } }
 - (BOOL)imageArchiveEnabled { return [self.defaults boolForKey:@"xb.imageArchiveEnabled"]; }
 - (void)setImageArchiveEnabled:(BOOL)v { [self.defaults setBool:v forKey:@"xb.imageArchiveEnabled"]; }
 - (BOOL)includeOwnRepliesInContext { return [self.defaults boolForKey:@"xb.includeOwnRepliesInContext"]; }
@@ -210,14 +245,18 @@ static NSString * const kUsagePrefix = @"xb.usage.";
 }
 
 - (void)setSession:(NSString *)wxid on:(BOOL)on {
+    @synchronized(self) {
     if (!wxid.length) return;
     NSMutableDictionary *states = [self sessionStates];
     states[wxid] = @(on);
     [self.defaults setObject:states forKey:kSessionStates];
     [self.defaults synchronize];
+    self.guardGeneration++;
+    }
 }
 
 - (void)clearSession:(NSString *)wxid {
+    @synchronized(self) {
     if (!wxid.length) return;
     NSMutableDictionary *states = [self sessionStates];
     [states removeObjectForKey:wxid];
@@ -230,40 +269,51 @@ static NSString * const kUsagePrefix = @"xb.usage.";
         [self.defaults setObject:m forKey:kSessionIndexes];
     }
     [self.defaults synchronize];
+    self.guardGeneration++;
+    }
 }
 
 // 第三阶段 3.2（2.10.3）：记忆提取白名单
 - (NSSet<NSString *> *)memoryExtractWhitelist {
     NSSet *s = [self.defaults objectForKey:kMemoryWhitelist];
-    return [s isKindOfClass:[NSSet class]] ? s : [NSSet set];
+    if ([s isKindOfClass:[NSSet class]]) return s;
+    if ([(id)s isKindOfClass:NSArray.class]) return [NSSet setWithArray:(NSArray *)(id)s];
+    return [NSSet set];
 }
 
 - (BOOL)isMemoryExtractAllowed:(NSString *)wxid {
     if (!wxid.length) return NO;
-    NSSet *wl = [self memoryExtractWhitelist];
-    if (wl.count == 0) return YES;          // 空白名单 = 不限制
-    return [wl containsObject:wxid];
+    return [self isAIConnected:wxid];
 }
 
 - (void)addMemoryExtractWhitelist:(NSString *)wxid {
+    @synchronized(self) {
     if (!wxid.length) return;
     NSMutableSet *wl = [[self memoryExtractWhitelist] mutableCopy];
     [wl addObject:wxid];
-    [self.defaults setObject:wl forKey:kMemoryWhitelist];
+    [self.defaults setObject:wl.allObjects forKey:kMemoryWhitelist];
     [self.defaults synchronize];
+    self.guardGeneration++;
+    }
 }
 
 - (void)removeMemoryExtractWhitelist:(NSString *)wxid {
+    @synchronized(self) {
     if (!wxid.length) return;
     NSMutableSet *wl = [[self memoryExtractWhitelist] mutableCopy];
     [wl removeObject:wxid];
-    [self.defaults setObject:wl forKey:kMemoryWhitelist];
+    [self.defaults setObject:wl.allObjects forKey:kMemoryWhitelist];
     [self.defaults synchronize];
+    self.guardGeneration++;
+    }
 }
 
 - (void)clearMemoryExtractWhitelist {
+    @synchronized(self) {
     [self.defaults removeObjectForKey:kMemoryWhitelist];
     [self.defaults synchronize];
+    self.guardGeneration++;
+    }
 }
 
 - (NSInteger)autoReplyIndexFor:(NSString *)wxid {

@@ -2,6 +2,7 @@
 #import "JGPTMemoryStore.h"
 #import "JGPTWeChat.h"
 #import "JGPTCommon.h"
+#import <CommonCrypto/CommonDigest.h>
 
 // LuN3cy 仓库 schema 的记录字段（见审计 §9）：
 //   MsgSvrID   -> messageKey = "svr-<MsgSvrID>"（与现有 svr- 前缀直接兼容）
@@ -70,6 +71,16 @@
         if (errorsOut) *errorsOut = @[@"文件读取失败或为空"];
         return JGPTImportResultBadFile;
     }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_CTX context; CC_SHA256_Init(&context);
+    const unsigned char *bytes = data.bytes;
+    for (NSUInteger offset = 0; offset < data.length;) {
+        CC_LONG n = (CC_LONG)MIN(data.length - offset, (NSUInteger)1048576);
+        CC_SHA256_Update(&context, bytes + offset, n); offset += n;
+    }
+    CC_SHA256_Final(digest, &context);
+    NSMutableString *sourceHash = [NSMutableString string];
+    for (NSUInteger i = 0; i < sizeof(digest); i++) [sourceHash appendFormat:@"%02x", digest[i]];
     // 宽容解析：顶层可以是 数组 / 字典(会话为键) / 带 records 字段的字典
     id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (!root) {
@@ -139,8 +150,17 @@
     for (NSString *wxid in byChat) {
         NSArray *records = byChat[wxid];
         NSMutableArray *entries = [NSMutableArray array];
+        NSUInteger rowIndex = 0;
         for (NSDictionary *d in records) {
             NSMutableDictionary *e = [NSMutableDictionary dictionary];
+            NSString *position = [NSString stringWithFormat:@"import-%@-%lu", sourceHash, (unsigned long)rowIndex++];
+            e[@"sourceRecordID"] = position;
+            // 导入文件只能提供声称的身份，不能假定与当前登录账号相同。
+            for (NSString *field in @[@"accountID", @"senderID", @"receiverID", @"rawFrom", @"rawTo"]) {
+                NSString *value = [self str:d keys:@[field]];
+                if (value.length) e[[@"imported_" stringByAppendingString:field]] = value;
+            }
+            e[@"directionVerified"] = @NO;
             // role：is_sender 优先，其次 messageKey/role 直取
             BOOL outgoing = NO;
             NSString *directRole = [self str:d keys:@[@"role"]];
@@ -167,7 +187,7 @@
                 int64_t svr = [self int64:d keys:@[@"MsgSvrID", @"msgSvrID", @"svrID"]];
                 if (svr > 0) key = [NSString stringWithFormat:@"svr-%lld", svr];
             }
-            if (key.length) e[@"messageKey"] = key;
+            e[@"messageKey"] = key.length ? key : position;
 
             // timestamp：CreateTime（秒/毫秒）或 timestamp
             NSTimeInterval ts = [self time:d keys:@[@"CreateTime", @"createTime", @"timestamp", @"time"]];

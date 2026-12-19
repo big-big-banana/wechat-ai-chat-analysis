@@ -26,7 +26,7 @@
 
 static void XMRecordSessionMessage(id msgWrap, NSString *chat) {
     JGPTConfig *config = [JGPTConfig shared];
-    if (!config.enabled || !chat.length || ![config isSessionOn:chat]) return;
+    if (!config.enabled || !chat.length || ![config isAIConnected:chat]) return;
     JGPTWeChat *wechat = [JGPTWeChat shared];
     NSMutableDictionary *entry = [[wechat historyLogEntryFor:msgWrap] mutableCopy];
     if (!entry) return;
@@ -39,7 +39,7 @@ static void XMRecordSessionMessage(id msgWrap, NSString *chat) {
         if (desc.length) entry[@"imageDesc"] = desc;
     }
     [[JGPTMemoryStore shared] logHistoryEntry:entry forChat:chat];
-    if ([NSUserDefaults.standardUserDefaults boolForKey:@"JGPTAssistantAutoOrganize"] && [wechat typeOf:msgWrap] == 1 && [JGPTAssistantStore.shared.authorizedChatIDs containsObject:chat]) {
+    if ([entry[@"directionVerified"] boolValue] && [NSUserDefaults.standardUserDefaults boolForKey:@"JGPTAssistantAutoOrganize"] && [wechat typeOf:msgWrap] == 1 && [JGPTAssistantStore.shared.authorizedChatIDs containsObject:chat]) {
         NSDictionary *snapshot = [entry copy]; NSString *key = [chat copy];
         static dispatch_queue_t queue; static dispatch_once_t once;
         dispatch_once(&once, ^{ queue = dispatch_queue_create("jgpt.assistant.organize", DISPATCH_QUEUE_SERIAL); });

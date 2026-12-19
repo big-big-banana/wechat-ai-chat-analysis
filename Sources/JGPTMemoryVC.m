@@ -244,7 +244,7 @@ static NSArray<NSNumber *> *XMTypeOrder(void) {
 
     // 白名单闸门前置提示（2.10.3）：白名单非空且本会话不在其中，点了也白点，先给明确提示
     if (![c isMemoryExtractAllowed:self.wxid]) {
-        [JGPTCommon toast:@"该会话未加入「记忆提取白名单」，不会创建记忆（设置页可加）" in:self.view];
+        [JGPTCommon toast:@"请在联系人详情页点击「接入 AI」" in:self.view];
         return;
     }
 

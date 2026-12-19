@@ -293,6 +293,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
 
 - (void)runPipelineFor:(NSString *)text chat:(NSString *)chat note:(JGPTMemoryNote *)note key:(NSString *)key timestamp:(NSTimeInterval)timestamp closing:(BOOL)closing {
     JGPTConfig *c = [JGPTConfig shared];
+    JGPTRequestGuard guard = [c externalGuardForChat:chat memory:NO];
     BOOL isGroup = [[JGPTWeChat shared] isGroup:chat];
 
     JGPTJudgeResult *result = [self placeholderJudge:text chat:chat];
@@ -304,6 +305,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
     NSString *publishKey = key.length ? key : [NSString stringWithFormat:@"%@|%@", chat, text];
 
     void (^draft)(void) = ^{
+        if (!guard()) { result.replies = @[]; result.humanRead = @"微信资料未获授权或授权已变更"; result.status = @"ok"; [self publishResult:result key:publishKey minInterval:0]; return; }
         BOOL ready = c.apiKey.length || !c.currentNeedsKey;
         if (!(c.genEnabled && ready)) {
             [self finish:result chat:chat note:note];
@@ -317,7 +319,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
         __block JGPTStream *stream = nil;
         stream = [JGPTStream startWithSystem:@"你只输出纯文本，一行一条。"
                                         user:prompt
-                                    laneName:@"chat"
+                                    laneName:@"chat" temperature:0.8 maxTokens:0 guard:guard
                                      onDelta:^(NSString *delta, NSString *accumulated) {
             NSArray *partial = [self partialRepliesFrom:accumulated];
             if (partial.count > lastCount) {
@@ -327,6 +329,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
                 [self publishResult:result key:publishKey minInterval:0.2];
             }
         } onFinish:^(NSString *accumulated, NSError *error) {
+            if (!guard()) { result.replies = @[]; result.status = @"ok"; [self publishResult:result key:publishKey minInterval:0]; return; }
             NSArray *replies = [self repliesFromFinalText:accumulated];
             if (replies.count) result.replies = replies;
             else if (!result.replies.count)
@@ -355,7 +358,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
     // 收到多少就先显示多少，用户看到的是文字一点点长出来，
     // 而不是先弹出本地兜底的「随口闲聊 60%」再整体替换。
     [JGPTStream startWithSystem:sys user:usr laneName:@"chat"
-                    temperature:-1 maxTokens:0
+                    temperature:-1 maxTokens:0 guard:guard
                        onDelta:^(NSString *delta, NSString *accumulated) {
         NSString *partial = [JGPTClient partialJSONStringForKey:@"humanRead" inText:accumulated];
         if (!partial.length || [partial isEqualToString:lastHumanRead]) return;
@@ -365,6 +368,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
         result.status = @"streaming";
         [self publishResult:result key:publishKey minInterval:0.25];
     } onFinish:^(NSString *accumulated, NSError *error) {
+        if (!guard()) { draft(); return; }
         NSDictionary *parsed = [JGPTClient parseJSONLoose:accumulated];
         // 必须真的解析出分析内容，空对象也算失败 ——
         // 否则会走 finish 里的默认文案，每条消息长得一模一样。
@@ -378,8 +382,9 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
         }
         JGPTLog(@"判断（流式）失败：%@ / %@", error.localizedDescription, accumulated);
         // 流式拿不到可用 JSON：退一次普通请求，仍然不行再用占位文案。
-        [[JGPTClient shared] chatWithSystem:sys user:usr laneName:@"chat" temperature:-1 maxTokens:0
+        [[JGPTClient shared] chatWithSystem:sys user:usr laneName:@"chat" temperature:-1 maxTokens:0 guard:guard
                                  completion:^(NSDictionary *json, NSString *raw, NSError *e2) {
+            if (!guard()) { draft(); return; }
             NSString *content = [JGPTClient extractMessageContent:json];
             NSDictionary *p = content ? [JGPTClient parseJSONLoose:content] : nil;
             if (!p && raw) p = [JGPTClient parseJSONLoose:raw];
@@ -609,6 +614,8 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
 - (void)regenerate:(JGPTJudgeResult *)result completion:(void (^)(JGPTJudgeResult *))completion {
     if (!result) return;
     JGPTConfig *c = [JGPTConfig shared];
+    JGPTRequestGuard guard = [c externalGuardForChat:result.chatID memory:NO];
+    if (!guard()) { if (completion) completion(result); return; }
     // P4.5：换一批接入统一查询驱动引擎（与手动/自动共用 Builder + 预算 + 检索 + 理解）。
     //   - 查询文本 = 原分析任务的消息（result.sourceText），保持「重新生成同一条」不更换会话/消息；
     //   - referenceTime = 该消息自身发送时间（不用导入/当前时间）；
@@ -625,7 +632,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
     __block JGPTStream *stream = nil;
     stream = [JGPTStream startWithSystem:@"你只输出纯文本，一行一条。"
                                     user:prompt
-                                laneName:@"chat"
+                                laneName:@"chat" temperature:0.8 maxTokens:0 guard:guard
                                  onDelta:^(NSString *delta, NSString *accumulated) {
         NSArray *partial = [self partialRepliesFrom:accumulated];
         if ((NSInteger)partial.count > lastCount) {
@@ -640,6 +647,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
             [JGPTInlineCard refreshVisibleChatList];
         }
     } onFinish:^(NSString *accumulated, NSError *error) {
+        if (!guard()) { result.replies = @[]; result.status = @"ok"; if (completion) completion(result); return; }
         NSArray *replies = [self repliesFromFinalText:accumulated];
         if (replies.count) result.replies = replies;
         result.status = @"ok";
@@ -658,7 +666,8 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
 
 - (void)updateMemory:(JGPTMemoryNote *)note chat:(NSString *)chat {
     JGPTConfig *c = [JGPTConfig shared];
-    if (!c.enabled || !c.memoryEnabled || ![c isSessionOn:chat]) return;
+    JGPTRequestGuard guard = [c externalGuardForChat:chat memory:YES];
+    if (!guard() || ![c isSessionOn:chat]) return;
     if (!c.apiKey.length && c.currentNeedsKey) return;
     if (![[JGPTMemoryStore shared] shouldSummarize:chat]) return;
 
@@ -668,9 +677,9 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
     NSString *transcript = pkg.history;
     NSString *prompt = [JGPTPrompts memoryUpdatePrompt:note transcript:transcript];
 
-    [[JGPTClient shared] chatWithSystem:@"你只输出 JSON。" user:prompt laneName:@"chat"
+    [[JGPTClient shared] chatWithSystem:@"你只输出 JSON。" user:prompt laneName:@"chat" temperature:0.8 maxTokens:0 guard:guard
                              completion:^(NSDictionary *json, NSString *raw, NSError *error) {
-        if (!c.enabled || !c.memoryEnabled || ![c isSessionOn:chat]) return;
+        if (error || !guard() || ![c isSessionOn:chat]) return;
         NSString *content = [JGPTClient extractMessageContent:json];
         NSDictionary *parsed = content ? [JGPTClient parseJSONLoose:content] : nil;
         if (!parsed) return;
@@ -742,6 +751,8 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
     }
 
     JGPTConfig *c = [JGPTConfig shared];
+    JGPTRequestGuard guard = [c externalGuardForChat:chat memory:NO];
+    if (!guard()) { [JGPTCommon toast:@"微信资料未获授权"]; return; }
     if (!c.enabled) {
         [JGPTCommon toast:@"AI 会话分析未启用"];
         return;
@@ -797,6 +808,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
 
         void (^afterJudge)(void) = ^{
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!guard()) { result.status = @"ok"; result.replies = @[]; [self publishResult:result key:publishKey minInterval:0]; return; }
                 // P4.5：手动分析起草走统一引擎 + 预算（与自动分析同一结构，检索结果进 Draft Prompt）
                 JGPTContextPackage *draftPkg = [self draftContextPackageForResult:result mode:JGPTLongTermMemoryModeCompact];
                 NSString *prompt = [JGPTPrompts draftPromptWithResult:result package:draftPkg
@@ -804,7 +816,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
                 __block NSInteger lastCount = 0;
                 [JGPTStream startWithSystem:@"你只输出纯文本，一行一条。"
                                         user:prompt
-                                    laneName:@"chat"
+                                    laneName:@"chat" temperature:0.8 maxTokens:0 guard:guard
                                      onDelta:^(NSString *delta, NSString *accumulated) {
                     NSArray *partial = [self partialRepliesFrom:accumulated];
                     if ((NSInteger)partial.count <= lastCount) return;
@@ -813,6 +825,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
                     result.status = @"streaming";
                     [self publishResult:result key:publishKey minInterval:0.2];
                 } onFinish:^(NSString *accumulated, NSError *streamError) {
+                    if (!guard()) { result.status = @"ok"; result.replies = @[]; [self publishResult:result key:publishKey minInterval:0]; return; }
                     NSArray *replies = [self repliesFromFinalText:accumulated];
                     if (replies.count) result.replies = replies;
                     result.status = @"ok";
@@ -828,7 +841,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
         };
 
         [JGPTStream startWithSystem:sys user:usr laneName:@"chat"
-                        temperature:-1 maxTokens:0
+                        temperature:-1 maxTokens:0 guard:guard
                            onDelta:^(NSString *delta, NSString *accumulated) {
             NSString *partial = [JGPTClient partialJSONStringForKey:@"humanRead" inText:accumulated];
             if (!partial.length || [partial isEqualToString:lastHumanRead]) return;
@@ -838,6 +851,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
             result.status = @"streaming";
             [self publishResult:result key:publishKey minInterval:0.25];
         } onFinish:^(NSString *accumulated, NSError *error) {
+            if (!guard()) { afterJudge(); return; }
             NSDictionary *parsed = [JGPTClient parseJSONLoose:accumulated];
             if (parsed) {
                 [self applyJudge:parsed to:result];
@@ -847,8 +861,9 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
                 return;
             }
             // 流式解析不出来再退一次普通请求
-            [[JGPTClient shared] chatWithSystem:sys user:usr laneName:@"chat" temperature:-1 maxTokens:0
+            [[JGPTClient shared] chatWithSystem:sys user:usr laneName:@"chat" temperature:-1 maxTokens:0 guard:guard
                                      completion:^(NSDictionary *json, NSString *raw, NSError *e2) {
+                if (!guard()) { afterJudge(); return; }
                 NSString *content = [JGPTClient extractMessageContent:json];
                 NSDictionary *p = content ? [JGPTClient parseJSONLoose:content] : nil;
                 if (!p && raw) p = [JGPTClient parseJSONLoose:raw];
@@ -893,7 +908,8 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
                       completion:(void (^)(NSInteger opsCount, NSError *error))completion {
     if (!chat.length) { if (completion) completion(0, nil); return; }
     JGPTConfig *c = [JGPTConfig shared];
-    if (!c.memoryEnabled) { if (completion) completion(0, nil); return; }
+    JGPTRequestGuard guard = [c externalGuardForChat:chat memory:YES];
+    if (!guard()) { if (completion) completion(0, [NSError errorWithDomain:@"JGPTAuthorization" code:1 userInfo:@{NSLocalizedDescriptionKey:@"未授权记忆提取"}]); return; }
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         JGPTMemoryStore *store = [JGPTMemoryStore shared];
@@ -914,20 +930,19 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
             return;
         }
         NSArray *existing = [store activeItemsForChatID:chat];
-        [JGPTMemoryExtractor extractFromTranscript:transcript chatID:chat existing:existing completion:^(NSArray *candidates, NSError *error) {
+        [JGPTMemoryExtractor extractFromTranscript:transcript chatID:chat existing:existing guard:guard completion:^(NSArray *candidates, NSError *error) {
             if (error || !candidates.count) {
                 dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(0, error); });
                 return;
             }
-            NSMutableArray *ops = [NSMutableArray array];
-            for (JGPTMemoryItem *candidate in candidates) {
-                NSArray *resolved = [JGPTMemoryResolver resolveCandidate:candidate relatedMemories:existing];
-                [ops addObjectsFromArray:resolved];
-            }
-            NSInteger count = (NSInteger)ops.count;
+            NSArray *ops=[JGPTMemoryResolver resolveCandidates:candidates relatedMemories:[store itemsForChatID:chat]];
             dispatch_async(dispatch_get_main_queue(), ^{
-                [store applyMemoryOps:ops];
-                if (completion) completion(count, nil);
+                BOOL authorized = guard();
+                NSMutableDictionary *committed = [NSMutableDictionary dictionary];
+                BOOL saved = authorized && [store applyMemoryOps:ops resultsOut:committed];
+                NSInteger actual = 0;
+                for (NSString *key in @[@"added", @"updated", @"superseded", @"disputed"]) actual += [committed[key] integerValue];
+                if (completion) completion(actual, saved ? nil : [NSError errorWithDomain:@"JGPTMemory" code:1 userInfo:@{NSLocalizedDescriptionKey:authorized ? @"部分或全部记忆未提交" : @"授权已变更"}]);
             });
         }];
     });
@@ -955,7 +970,8 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
 - (void)extractAndStoreLongTermMemoriesForChat:(NSString *)chat {
     if (!chat.length) return;
     JGPTConfig *c = [JGPTConfig shared];
-    if (!c.enabled || !c.memoryEnabled || ![c isSessionOn:chat]) return;
+    JGPTRequestGuard guard = [c externalGuardForChat:chat memory:YES];
+    if (!guard() || ![c isAIConnected:chat]) return;
 
     [self.lock lock];
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
@@ -966,27 +982,7 @@ extern void XMSwipeCardHeightCache(NSString *msgKey);
     if (!due) return;
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        if (!c.enabled || !c.memoryEnabled || ![c isSessionOn:chat]) return;
-        JGPTMemoryStore *store = [JGPTMemoryStore shared];
-        // 提取用的窗口：比实时回复窗口大一些（长期记忆关心的是"这段时间发生了什么"，
-        // 不是只看最近 3~6 条），取全部历史（不做窗口限制，"这段时间发生了什么"是长期记忆的核心）
-        NSArray *transcript = [store fullHistoryFor:chat];
-        if (!transcript.count) return;
-
-        NSArray *existing = [store activeItemsForChatID:chat];
-        [JGPTMemoryExtractor extractFromTranscript:transcript chatID:chat existing:existing completion:^(NSArray *candidates, NSError *error) {
-            if (error || !candidates.count) return;
-
-            NSMutableArray *ops = [NSMutableArray array];
-            for (JGPTMemoryItem *candidate in candidates) {
-                NSArray *resolved = [JGPTMemoryResolver resolveCandidate:candidate relatedMemories:existing];
-                [ops addObjectsFromArray:resolved];
-            }
-
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (c.enabled && c.memoryEnabled && [c isSessionOn:chat]) [store applyMemoryOps:ops];
-            });
-        }];
+        if (guard() && [c isAIConnected:chat]) [JGPTMemoryBackfill.shared extractNextAutomaticBatchForChat:chat];
     });
 }
 

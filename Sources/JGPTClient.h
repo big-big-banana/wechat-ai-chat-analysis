@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import "JGPTConfig.h"
 
 typedef void (^JGPTCompletion)(NSDictionary *json, NSString *raw, NSError *error);
 typedef void (^JGPTMediaCompletion)(NSArray<NSString *> *urls, NSString *text, NSError *error);
@@ -22,6 +23,10 @@ typedef void (^JGPTMediaCompletion)(NSArray<NSString *> *urls, NSString *text, N
            temperature:(double)temperature
              maxTokens:(NSInteger)maxTokens
             completion:(JGPTCompletion)completion;
+
+- (void)chatWithSystem:(NSString *)system user:(NSString *)user laneName:(NSString *)lane
+           temperature:(double)temperature maxTokens:(NSInteger)maxTokens
+                 guard:(JGPTRequestGuard)guard completion:(JGPTCompletion)completion;
 
 // 画图（/v1/images/generations，图生图 /v1/images/edits）
 - (void)generateImage:(NSString *)prompt

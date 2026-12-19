@@ -158,7 +158,8 @@ static NSString *XMFirstr(NSString *q, NSArray<NSString *> *words) {
         "\"ambiguity\":[\"存在的歧义，不自行消除\"],\"confidence\":0.0~1.0}";
     NSString *user = [NSString stringWithFormat:@"提问：%@（提问时刻 Unix=%.0f，时区 %@）", query, ref, tz ?: @"Asia/Shanghai"];
 #ifdef JGPT_BUILD_MODEL_QUERY
-    [[JGPTClient shared] chatWithSystem:sys user:user laneName:@"query" temperature:-1 maxTokens:0
+    JGPTRequestGuard guard = [JGPTConfig.shared externalGuardForChat:chatID memory:NO];
+    [[JGPTClient shared] chatWithSystem:sys user:user laneName:@"query" temperature:-1 maxTokens:0 guard:guard
                               completion:^(NSDictionary *json, NSString *raw, NSError *error) {
         if (error) {
             JGPTQueryUnderstanding *u = [self understandRule:query referenceTime:ref timezone:tz];

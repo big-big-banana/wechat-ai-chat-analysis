@@ -54,6 +54,8 @@ static NSString *XMMemTypeName(JGPTMemoryType t) {
         return;
     }
     JGPTConfig *c = [JGPTConfig shared];
+    JGPTRequestGuard guard = [c externalGuardForChat:chatID memory:YES];
+    if (!guard()) { [self finish:nil error:[NSError errorWithDomain:@"JGPTAuthorization" code:1 userInfo:@{NSLocalizedDescriptionKey:@"微信记忆未获外发授权"}] completion:completion]; return; }
     if (!c.apiKey.length && c.currentNeedsKey) {
         [self finish:nil error:[NSError errorWithDomain:@"微信 AI 会话分析" code:1
                                                userInfo:@{NSLocalizedDescriptionKey: @"还没填 API Key，去设置里配上再试"}]
@@ -69,7 +71,7 @@ static NSString *XMMemTypeName(JGPTMemoryType t) {
                                    user:memDesc
                                laneName:@"memory"
                               temperature:0.0
-                                maxTokens:0
+                                maxTokens:0 guard:guard
                                completion:^(NSDictionary *json, NSString *raw, NSError *e) {
         if (e) { [self finish:nil error:e completion:completion]; return; }
         NSDictionary *parsed = [JGPTClient extractMessageContent:json] ? [JGPTClient parseJSONLoose:[JGPTClient extractMessageContent:json]] : nil;
@@ -122,6 +124,7 @@ static NSString *XMMemTypeName(JGPTMemoryType t) {
             JGPTMemoryItem *rep = [JGPTMemoryItem new];
             rep.memoryId = [[NSUUID UUID] UUIDString];
             rep.chatID = chatID;
+        rep.accountID = target.accountID; rep.subjectID = target.subjectID;
             rep.type = target.type;
             rep.content = newContent;
             rep.sourceMessageIds = target.sourceMessageIds;
@@ -145,6 +148,7 @@ static NSString *XMMemTypeName(JGPTMemoryType t) {
         JGPTMemoryItem *rep = [JGPTMemoryItem new];
         rep.memoryId = [[NSUUID UUID] UUIDString];
         rep.chatID = chatID;
+        rep.accountID = target.accountID; rep.subjectID = target.subjectID;
         rep.type = target.type;
         rep.content = newContent.length ? newContent : annotation; // 没有修订内容就用批注本身作为争议的另一说法
         rep.createdAt = target.updatedAt;

@@ -329,12 +329,11 @@
   async function showPrivacy() {
     if(activeTurn)return notify("请先停止当前回答");
     const settings=await api("chat.permissions");
-    const external=input("checkbox","允许 AI 按需使用微信资料"); external.checked=!!(settings.externalChatIDs||[]).length;
-    const chosen=new Set(cache.granted.map(c=>c.id));
+    const chosen=new Set(settings.externalChatIDs||[]);
     const body=el("div","column"), rows=el("div","stack"), picked=el("p","muted");
     const displayed=el("div","selected-scopes");
-    const refreshChosen=()=>{picked.textContent=`已选 ${chosen.size} / 5 个会话`;displayed.replaceChildren(...[...chosen].map(id=>button(labelChat(id),()=>{chosen.delete(id);const row=[...rows.querySelectorAll("input")].find(x=>x.value===id);if(row)row.checked=false;refreshChosen();},"chip selected-chip","close")));};
-    const help=el("p","muted","仅列出插件已有本地历史的会话。选择 AI 可以读取的会话。可以独立启用模型使用这些资料；关闭后普通聊天仍可使用。");
+    const refreshChosen=()=>{picked.textContent=`已接入 ${chosen.size} 个会话`;displayed.replaceChildren(...[...chosen].map(id=>button(labelChat(id),()=>{chosen.delete(id);const row=[...rows.querySelectorAll("input")].find(x=>x.value===id);if(row)row.checked=false;refreshChosen();},"chip selected-chip","close")));};
+    const help=el("p","muted","在微信联系人详情页点击「接入 AI」，即可自动同步聊天并整理记忆。这里也可以集中管理已接入的联系人。");
     const dlgTitle="授权与隐私";
     let generation=0;
     const load=async(query="",offset=0)=>{
@@ -343,15 +342,15 @@
       try{
         const d=await api("workspace.catalog",{query,offset});if(activeDialog!==dlg||revision!==generation)return;
         cache.catalog=[...new Map(cache.catalog.concat(d.chats).map(c=>[c.id,c])).values()];
-        const mapped=d.chats.map(c=>{const box=input("checkbox",c.name);box.value=c.id;box.checked=chosen.has(c.id);box.onchange=()=>{if(box.checked&&chosen.size>=5){box.checked=false;notify("一次最多授权 5 个会话");return;}if(box.checked)chosen.add(c.id);else chosen.delete(c.id);refreshChosen();};return el("label","choice",box,el("strong","",c.name),chip(c.group?"群聊":"联系人"));});
+        const mapped=d.chats.map(c=>{const box=input("checkbox",c.name);box.value=c.id;box.checked=chosen.has(c.id);box.onchange=()=>{if(box.checked)chosen.add(c.id);else chosen.delete(c.id);refreshChosen();};return el("label","choice",box,el("strong","",c.name),chip(c.group?"群聊":"联系人"));});
         if(!offset)rows.replaceChildren();else rows.querySelector(".scope-more")?.remove();rows.append(...mapped);
         if(d.more)rows.append(button("查看更多会话",()=>load(query,offset+d.chats.length),"button small scope-more"));
-        if(!offset&&!mapped.length)rows.append(textEmpty("没有匹配会话","如果插件还未存有历史，可以先回微信插件按会话导入。"));
+        if(!offset&&!mapped.length)rows.append(textEmpty("没有匹配会话","可直接在微信联系人详情页接入 AI。"));
         refreshChosen();
       }catch(e){if(activeDialog===dlg&&revision===generation)rows.replaceChildren(textEmpty("授权目录不可用",e.message));}
     };
-    body.append(help,el("label","choice",external,el("div","",el("strong","","允许 AI 按需使用微信资料"),el("p","muted",settings.endpoint?`仅在已选会话和当前模型服务 ${settings.endpoint} 范围内生效，更换接口后需重新设置。`:"请先配置模型接口。"))),picked,displayed,searchForm("查找联系人或群聊", "",q=>load(q),"筛选"),rows,button("保存授权范围",async()=>{
-      await api("history.setAuthorizedChats",{chatIDs:[...chosen],external:external.checked});await refreshCatalog();conversationId="";conversationMessages=[];historyOffset=0;historyMore=false;cache.ai=null;cache.query="";cache.chat="";cache.eventChat="";cache.memoryChat="";cache.aiChat="";closeDialog();setConnection();notify("授权范围已更新");await render();
+    body.append(help,el("p","muted",settings.endpoint?`接入后使用当前模型服务 ${settings.endpoint} 整理记忆。更换接口后需重新接入。`:"请先配置模型接口。"),picked,displayed,searchForm("查找联系人或群聊", "",q=>load(q),"筛选"),rows,button("保存授权范围",async()=>{
+      await api("history.setAuthorizedChats",{chatIDs:[...chosen],external:true});await refreshCatalog();conversationId="";conversationMessages=[];historyOffset=0;historyMore=false;cache.ai=null;cache.query="";cache.chat="";cache.eventChat="";cache.memoryChat="";cache.aiChat="";closeDialog();setConnection();notify("授权范围已更新");await render();
     },"button dark","shield"));
     showDialog(dlgTitle,body);const dlg=activeDialog;refreshChosen();await load();
   }

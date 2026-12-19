@@ -21,10 +21,12 @@
 @property (nonatomic, copy) NSString *lane;
 @property (nonatomic, assign) double temperature;
 @property (nonatomic, assign) NSInteger maxTokens;
+@property (nonatomic, copy) JGPTRequestGuard guard;
 + (instancetype)startWithChatMessages:(NSArray<NSDictionary<NSString *, NSString *> *> *)messages
                              laneName:(NSString *)lane
                           temperature:(double)temperature
                             maxTokens:(NSInteger)maxTokens
+                                guard:(JGPTRequestGuard)guard
                               onDelta:(JGPTStreamDelta)onDelta
                              onFinish:(JGPTStreamDone)onFinish;
 @end
@@ -35,6 +37,12 @@
                          laneName:(NSString *)lane
                           onDelta:(JGPTStreamDelta)onDelta
                          onFinish:(JGPTStreamDone)onFinish {
+    return [self startWithMessages:messages laneName:lane guard:nil onDelta:onDelta onFinish:onFinish];
+}
+
++ (instancetype)startWithMessages:(NSArray<NSDictionary<NSString *,NSString *> *> *)messages
+                         laneName:(NSString *)lane guard:(JGPTRequestGuard)guard
+                          onDelta:(JGPTStreamDelta)onDelta onFinish:(JGPTStreamDone)onFinish {
     if (![messages isKindOfClass:[NSArray class]] || messages.count > 30) {
         NSError *error = [NSError errorWithDomain:@"JGPTStream" code:2 userInfo:@{NSLocalizedDescriptionKey: @"对话上下文格式无效"}];
         if (onFinish) dispatch_async(dispatch_get_main_queue(), ^{ onFinish(@"", error); });
@@ -63,7 +71,7 @@
         }
         [validated addObject:@{@"role": role, @"content": content}];
     }
-    return [self startWithChatMessages:validated laneName:lane temperature:0.8 maxTokens:0 onDelta:onDelta onFinish:onFinish];
+    return [self startWithChatMessages:validated laneName:lane temperature:0.8 maxTokens:0 guard:guard onDelta:onDelta onFinish:onFinish];
 }
 
 + (instancetype)startWithSystem:(NSString *)system
@@ -83,16 +91,23 @@
                       maxTokens:(NSInteger)maxTokens
                         onDelta:(JGPTStreamDelta)onDelta
                        onFinish:(JGPTStreamDone)onFinish {
+    return [self startWithSystem:system user:user laneName:lane temperature:temperature maxTokens:maxTokens guard:nil onDelta:onDelta onFinish:onFinish];
+}
+
++ (instancetype)startWithSystem:(NSString *)system user:(NSString *)user laneName:(NSString *)lane
+                    temperature:(double)temperature maxTokens:(NSInteger)maxTokens guard:(JGPTRequestGuard)guard
+                        onDelta:(JGPTStreamDelta)onDelta onFinish:(JGPTStreamDone)onFinish {
     NSMutableArray *messages = [NSMutableArray array];
     if (system.length) [messages addObject:@{@"role": @"system", @"content": system}];
     [messages addObject:@{@"role": @"user", @"content": user ?: @""}];
-    return [self startWithChatMessages:messages laneName:lane temperature:temperature maxTokens:maxTokens onDelta:onDelta onFinish:onFinish];
+    return [self startWithChatMessages:messages laneName:lane temperature:temperature maxTokens:maxTokens guard:guard onDelta:onDelta onFinish:onFinish];
 }
 
 + (instancetype)startWithChatMessages:(NSArray<NSDictionary<NSString *,NSString *> *> *)messages
                              laneName:(NSString *)lane
                           temperature:(double)temperature
                             maxTokens:(NSInteger)maxTokens
+                                guard:(JGPTRequestGuard)guard
                               onDelta:(JGPTStreamDelta)onDelta
                              onFinish:(JGPTStreamDone)onFinish {
     // temperature < 0 表示不带这个参数（有些推理模型会 400 拒掉 temperature）。
@@ -102,6 +117,7 @@
     s.lane = lane;
     s.temperature = temperature;
     s.maxTokens = maxTokens;
+    s.guard = guard;
     s.buffer = [NSMutableData data];
     s.rawBody = [NSMutableData data];
     s.accumulated = [NSMutableString string];
@@ -140,13 +156,18 @@
     cfg.timeoutIntervalForRequest = 180;
     cfg.timeoutIntervalForResource = 600;
     s.session = [NSURLSession sessionWithConfiguration:cfg delegate:s delegateQueue:nil];
+    if (guard && !guard()) {
+        [s.session invalidateAndCancel];
+        dispatch_async(dispatch_get_main_queue(), ^{ [s finishWithError:[NSError errorWithDomain:@"JGPTAuthorization" code:1 userInfo:@{NSLocalizedDescriptionKey:@"微信资料授权无效或已变更"}]]; });
+        return s;
+    }
     s.task = [s.session dataTaskWithRequest:req];
     [s.task resume];
     return s;
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
-    completionHandler([self.lane hasPrefix:@"assistant_h5"] ? nil : request);
+    completionHandler((self.guard || [self.lane hasPrefix:@"assistant_h5"]) ? nil : request);
 }
 - (void)cancel {
     [self.task cancel];
@@ -156,6 +177,10 @@
 - (void)finishWithError:(NSError *)err {
     if (self.finished) return;
     self.finished = YES;
+    if (self.guard && !self.guard()) {
+        err = [NSError errorWithDomain:@"JGPTAuthorization" code:1 userInfo:@{NSLocalizedDescriptionKey:@"微信资料授权已变更"}];
+        [self.accumulated setString:@""]; [self.reasoning setString:@""]; [self.rawBody setLength:0];
+    }
     [self.session finishTasksAndInvalidate];
 
     // 服务端不支持 stream 时会直接返回一整段 JSON（没有 data: 行）。
@@ -195,7 +220,7 @@ didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSe
     NSInteger code = [(NSHTTPURLResponse *)response statusCode];
     NSString *ctype = [(NSHTTPURLResponse *)response valueForHTTPHeaderField:@"Content-Type"];
     self.isSSE = [ctype.lowercaseString containsString:@"event-stream"];
-    if (code >= ([self.lane hasPrefix:@"assistant_h5"] ? 300 : 400)) {
+    if (code >= ((self.guard || [self.lane hasPrefix:@"assistant_h5"]) ? 300 : 400)) {
         completionHandler(NSURLSessionResponseCancel);
         NSError *e = [NSError errorWithDomain:@"微信 AI 会话分析" code:code
                                      userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"HTTP %ld", (long)code]}];
@@ -206,6 +231,7 @@ didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSe
 }
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
+    if (self.guard && !self.guard()) { [self cancel]; return; }
     [self.rawBody appendData:data];
     [self.buffer appendData:data];
 
@@ -256,7 +282,7 @@ didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSe
     [self.accumulated appendString:delta];
     if (self.onDelta) {
         NSString *acc = [self.accumulated copy];
-        dispatch_async(dispatch_get_main_queue(), ^{ self.onDelta(delta, acc); });
+        dispatch_async(dispatch_get_main_queue(), ^{ if (!self.guard || self.guard()) self.onDelta(delta, acc); });
     }
 }
 
